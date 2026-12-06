@@ -292,6 +292,8 @@ pub(crate) struct Core {
     /// caches, where device creation enabled it (`floor::Capabilities::indirect_commands`); an
     /// indirect command buffer is refused without them.
     pub(crate) indirect: Option<crate::indirect::Indirect>,
+    draw_indirect_limit: u32,
+    pub(crate) draw_indirect_first_instance: bool,
     /// Device creation enabled `linearColorAttachment` (`VK_NV_linear_color_attachment`, where
     /// the device lists it): an opaque handle's surface plane whose format's `LINEAR` tiling
     /// renders through `VK_FORMAT_FEATURE_2_LINEAR_COLOR_ATTACHMENT_BIT_NV` alone lies in place
@@ -478,6 +480,9 @@ pub(crate) struct Queues {
 #[non_exhaustive]
 #[derive(Clone, Default)]
 pub struct DeviceOptions {
+    /// No Metal counterpart. Opt in to combining draws into a Vulkan indirect draw command
+    /// where the logical device enables `multiDrawIndirect`.
+    pub multi_draw_indirect: bool,
     /// The consumer's hooks around each allocation of the pool: its map before any of its blocks
     /// goes out, and its unmap before the allocation is freed. `None` where the consumer keeps no
     /// mapping of its own.
@@ -953,6 +958,9 @@ impl Device {
             fault,
             mesh,
             indirect,
+            draw_indirect_limit: capabilities.draw_indirect_limit(options.multi_draw_indirect),
+            draw_indirect_first_instance: capabilities.features.core.draw_indirect_first_instance
+                == vk::TRUE,
             linear_attachments: (capabilities.features.linear_attachment).linear_color_attachment
                 == vk::TRUE,
             resolve_modes,
@@ -1470,6 +1478,12 @@ impl Device {
         &self.shared.core
     }
 
+    /// No Metal counterpart. The maximum number of draws in one Vulkan indirect draw command
+    /// with batching enabled, or zero when batching is unavailable or disabled.
+    pub fn draw_indirect_limit(&self) -> u32 {
+        self.core().draw_indirect_limit()
+    }
+
     /// Gives up this handle where it is not the last, which ends nothing; the last comes back,
     /// for the caller to drop once it holds no lock, which ends the device on its thread. A call
     /// that holds a handle while another thread may drop the consumer's last one gives its own up
@@ -1884,6 +1898,10 @@ impl Core {
             (true, Some(layout)) => layout,
             _ => self.layout,
         }
+    }
+
+    pub(crate) fn draw_indirect_limit(&self) -> u32 {
+        self.draw_indirect_limit
     }
 
     /// A digest of what the device enabled: its extensions, the consumer's features and the
