@@ -724,6 +724,9 @@ struct Allocation {
     /// Its block out is a texture block ([`crate::places`]), which fills its allocation: a whole
     /// unit, or a long allocation of its own length. False once it is idle.
     texture: bool,
+    /// Reserved for image placement when buffer address replay is enabled. This allocation
+    /// stays in the texture pool after its last block comes back.
+    texture_only: bool,
     /// When it became idle, in nanoseconds of [`host_time`](crate::host_time): when it was made,
     /// or when its last live block came back. The oldest idle allocation is freed first.
     idle_since: u64,
@@ -1361,7 +1364,9 @@ impl Pool {
             return Err(Error::Quiesced);
         }
         let texture = matches!(site, Site::TextureBlock);
-        if let Some((carve, idle_since, long, ahead)) = state.fit(class, len, align, texture) {
+        if let Some((carve, idle_since, long, ahead)) =
+            state.fit(class, len, align, texture, core.capture_replay)
+        {
             if ahead {
                 self.counters.site_take_ahead(site, len);
             }
@@ -1586,7 +1591,7 @@ impl Pool {
         let state = self.lock();
         let alloc = state.allocations[memory.class.index()]
             .iter()
-            .find(|a| a.memory == memory.memory)?;
+            .find(|a| a.memory == memory.memory && !a.texture_only)?;
 
         Some(BlockCaptureInfo {
             class: memory.class,
@@ -1645,7 +1650,7 @@ impl Pool {
         // The allocation this device already holds at the capture's address, a free range of it.
         let carve_held = |state: &mut State| {
             let allocation = (state.allocations[index].iter_mut())
-                .find(|a| a.address == want_base && a.len == cap.alloc_len)?;
+                .find(|a| !a.texture_only && a.address == want_base && a.len == cap.alloc_len)?;
             if !allocation.free.take_at(cap.offset, cap.len) {
                 return None;
             }
@@ -1923,8 +1928,12 @@ impl State {
     /// free bytes would wait until they ran low; in return a take of up to a unit, the 16 MiB
     /// ones among them, lands in memory made ahead once the block-maker thread has made it.
     fn whole(&self, class: MemoryClass) -> bool {
-        (self.allocations[class.index()].iter())
-            .any(|allocation| allocation.unit() && !allocation.retiring && allocation.live == 0)
+        (self.allocations[class.index()].iter()).any(|allocation| {
+            allocation.unit()
+                && !allocation.texture_only
+                && !allocation.retiring
+                && allocation.live == 0
+        })
     }
 
     /// The allocation of `class` whose memory is `memory`.
@@ -1944,9 +1953,11 @@ impl State {
         len: u64,
         align: u64,
         texture: bool,
+        split_textures: bool,
     ) -> Option<(Carve, Option<u64>, bool, bool)> {
+        let texture_only = split_textures && texture;
         let (allocation, base) = (self.allocations[class.index()].iter_mut())
-            .filter(|allocation| allocation.serves(len))
+            .filter(|allocation| allocation.texture_only == texture_only && allocation.serves(len))
             .find_map(|allocation| {
                 let base = allocation.free.take(len, align)?;
                 Some((allocation, base))
@@ -1975,7 +1986,9 @@ impl State {
     fn aging(&self, class: MemoryClass) -> (Vec<(u64, vk::DeviceMemory)>, u64) {
         let idle = (self.allocations[class.index()].iter())
             .filter(|allocation| allocation.live == 0 && !allocation.retiring);
-        let reserve = idle.clone().rfind(|allocation| allocation.unit());
+        let reserve = idle
+            .clone()
+            .rfind(|allocation| allocation.unit() && !allocation.texture_only);
         let mut weighed: Vec<(u64, vk::DeviceMemory)> = idle
             .filter(|allocation| reserve.is_none_or(|reserve| reserve.memory != allocation.memory))
             .map(|allocation| (allocation.idle_since, allocation.memory))
@@ -2504,6 +2517,8 @@ fn make_allocation_ex(
     replay: Option<(u64, u64)>,
 ) -> Result<Allocation, Error> {
     let device = &core.device;
+    let texture_only = core.capture_replay && matches!(site, Some(Site::TextureBlock));
+    let capture_replay = core.capture_replay && !texture_only;
     let (id, freed_at) = {
         let mut state = core.pool.lock();
         (
@@ -2517,7 +2532,7 @@ fn make_allocation_ex(
         .size(len)
         .usage(floor::BUFFER_USAGE)
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
-    if core.capture_replay {
+    if capture_replay {
         info = info.flags(vk::BufferCreateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY);
         if replay.is_some_and(|(b, _)| b != 0) {
             info = info.push_next(&mut buf_opaque);
@@ -2530,7 +2545,7 @@ fn make_allocation_ex(
     // SAFETY: the buffer is the device's.
     let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
     let mut mem_flags = vk::MemoryAllocateFlags::DEVICE_ADDRESS;
-    if core.capture_replay {
+    if capture_replay {
         mem_flags |= vk::MemoryAllocateFlags::DEVICE_ADDRESS_CAPTURE_REPLAY;
     }
     let mut flags = vk::MemoryAllocateFlagsInfo::default().flags(mem_flags);
@@ -2540,7 +2555,7 @@ fn make_allocation_ex(
         .allocation_size(requirements.size.max(len))
         .memory_type_index(core.memory_type(class))
         .push_next(&mut flags);
-    if core.capture_replay && replay.is_some_and(|(_, m)| m != 0) {
+    if capture_replay && replay.is_some_and(|(_, m)| m != 0) {
         allocate_info = allocate_info.push_next(&mut mem_opaque);
     }
     let bits = requirements.memory_type_bits;
@@ -2571,6 +2586,7 @@ fn make_allocation_ex(
         live: 0,
         placed: 0,
         texture: false,
+        texture_only,
         idle_since: crate::host_time(),
         made: (0, 0),
         wait: Wait::Progress(0),
@@ -2603,11 +2619,11 @@ fn make_allocation_ex(
     {
         allocation.address += core.placed_past;
     }
-    if core.capture_replay {
+    if capture_replay {
         // SAFETY: `bufferDeviceAddress` (the floor's) and `bufferDeviceAddressCaptureReplay`
         // (`core.capture_replay`) are enabled, the buffer was created above with
-        // `DEVICE_ADDRESS_CAPTURE_REPLAY` under the same gate, the device has one physical
-        // device, and the buffer is bound (`VUID-vkGetBufferOpaqueCaptureAddress-None-03326`,
+        // `DEVICE_ADDRESS_CAPTURE_REPLAY` under the same gate (`capture_replay`), the device
+        // has one physical device, and the buffer is bound (`VUID-vkGetBufferOpaqueCaptureAddress-None-03326`,
         // `-pInfo-10725`, `-device-03327`, `VUID-VkBufferDeviceAddressInfo-buffer-02601`).
         allocation.opaque_buffer_address = unsafe { device.get_buffer_opaque_capture_address(&of) };
         let mof = vk::DeviceMemoryOpaqueCaptureAddressInfo::default().memory(memory);
