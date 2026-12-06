@@ -753,7 +753,9 @@ enum	metal2vulkan::error::PrivateRenderField	#[derive(Clone, Copy, Debug, Partia
 enum	metal2vulkan::error::RefusalBasis	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum RefusalBasis
 enum	metal2vulkan::error::Retry	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum Retry
 enum	metal2vulkan::error::RuntimeInput	#[derive(Clone, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum RuntimeInput
+enum	metal2vulkan::error::StageIoCause	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum StageIoCause
 enum	metal2vulkan::error::TessellationCause	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum TessellationCause
+enum	metal2vulkan::error::VaryingCause	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum VaryingCause
 enum	metal2vulkan::error::VerifyError	#[derive(Clone, Debug, PartialEq, Eq)] #[non_exhaustive] pub enum VerifyError
 enum	metal2vulkan::library::FunctionStage	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum FunctionStage
 enum	metal2vulkan::library::LibraryType	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub enum LibraryType
@@ -1291,13 +1293,6 @@ field	metal2vulkan-runtime::AllocationInfo.id	pub id: AllocationId
 field	metal2vulkan-runtime::AllocationInfo.len	pub len: u64
 field	metal2vulkan-runtime::AllocationInfo.make_nanos	pub make_nanos: u64
 field	metal2vulkan-runtime::AllocationInfo.make_start	pub make_start: u64
-field	metal2vulkan-runtime::BlockCaptureInfo.alloc_len	pub alloc_len: u64
-field	metal2vulkan-runtime::BlockCaptureInfo.class	pub class: MemoryClass
-field	metal2vulkan-runtime::BlockCaptureInfo.gpu_address	pub gpu_address: u64
-field	metal2vulkan-runtime::BlockCaptureInfo.len	pub len: u64
-field	metal2vulkan-runtime::BlockCaptureInfo.offset	pub offset: u64
-field	metal2vulkan-runtime::BlockCaptureInfo.opaque_buffer_address	pub opaque_buffer_address: u64
-field	metal2vulkan-runtime::BlockCaptureInfo.opaque_memory_address	pub opaque_memory_address: u64
 field	metal2vulkan-runtime::BlockInfo.allocation	pub allocation: AllocationId
 field	metal2vulkan-runtime::BlockInfo.class	pub class: MemoryClass
 field	metal2vulkan-runtime::BlockInfo.contents	pub contents: Option<NonNull<u8>>
@@ -2011,7 +2006,6 @@ field	metal2vulkan-runtime::Viewport.znear	pub znear: f64
 field	metal2vulkan-runtime::VisibleFunctionTableDescriptor.function_count	pub function_count: u64
 field	metal2vulkan-runtime::floor::BelowFloor.missing	pub missing: Vec<Missing>
 field	metal2vulkan-runtime::floor::Capabilities.attachment_reads	pub attachment_reads: bool
-field	metal2vulkan-runtime::floor::Capabilities.buffer_device_address_capture_replay	pub buffer_device_address_capture_replay: bool
 field	metal2vulkan-runtime::floor::Capabilities.buffer_int64_atomics	pub buffer_int64_atomics: bool
 field	metal2vulkan-runtime::floor::Capabilities.extensions	pub extensions: Vec<&'static CStr>
 field	metal2vulkan-runtime::floor::Capabilities.features	pub features: Features
@@ -3009,6 +3003,7 @@ fn	metal2vulkan::metal::format::image_view_type	pub fn image_view_type(ty: Textu
 fn	metal2vulkan::metal::format::imageblock_sample_length	pub fn imageblock_sample_length(formats: &[Option<PixelFormat>]) -> Option<u32>
 fn	metal2vulkan::metal::format::integer_channels_word	pub fn integer_channels_word(pf: PixelFormat) -> u32
 fn	metal2vulkan::metal::format::is_depth_stencil	pub fn is_depth_stencil(pf: PixelFormat) -> bool
+fn	metal2vulkan::metal::format::normalized_color	pub fn normalized_color(pf: PixelFormat) -> bool
 fn	metal2vulkan::metal::format::plane_formats	pub fn plane_formats(pf: PixelFormat) -> Option<[PixelFormat; 2]>
 fn	metal2vulkan::metal::format::required_storage_texel_buffer	pub fn required_storage_texel_buffer(f: vk::Format) -> bool
 fn	metal2vulkan::metal::format::rotated_channels	pub fn rotated_channels(pf: PixelFormat) -> bool
@@ -3020,6 +3015,7 @@ fn	metal2vulkan::metal::format::srgb_raw_twin	pub fn srgb_raw_twin(pf: PixelForm
 fn	metal2vulkan::metal::format::srgb_sibling	pub fn srgb_sibling(pf: PixelFormat) -> Option<PixelFormat>
 fn	metal2vulkan::metal::format::storage_image_choice	pub fn storage_image_choice(pf: PixelFormat, profile: &DeviceProfile) -> Result<StorageImageChoice, Error>
 fn	metal2vulkan::metal::format::storage_view_formats	pub fn storage_view_formats(pf: PixelFormat, profile: &DeviceProfile) -> Vec<vk::Format>
+fn	metal2vulkan::metal::format::swizzle_reads_unchanged	pub fn swizzle_reads_unchanged(pf: PixelFormat, swizzle: TextureSwizzleChannels) -> bool
 fn	metal2vulkan::metal::format::texel_buffer_form	pub fn texel_buffer_form(pf: PixelFormat, usage: TextureUsage, profile: &DeviceProfile) -> Option<TexelBufferForm>
 fn	metal2vulkan::metal::format::texel_buffer_read_write	pub const fn texel_buffer_read_write(usage: TextureUsage) -> bool
 fn	metal2vulkan::metal::format::texel_buffer_words	pub fn texel_buffer_words(pf: PixelFormat) -> Option<TexelWords>
@@ -6087,7 +6083,6 @@ method	metal2vulkan-runtime::BlitCommandEncoder::reset_commands_in_buffer	pub fn
 method	metal2vulkan-runtime::BlitCommandEncoder::synchronize_resource	pub fn synchronize_resource(&mut self, resource: Resource<'_>) -> Result<(), Error>
 method	metal2vulkan-runtime::BlitCommandEncoder::update_fence	pub fn update_fence(&mut self, fence: &Fence) -> Result<(), Error>
 method	metal2vulkan-runtime::BlitCommandEncoder::wait_for_fence	pub fn wait_for_fence(&mut self, fence: &Fence) -> Result<(), Error>
-method	metal2vulkan-runtime::Block::capture_info	pub fn capture_info(&self) -> Option<memory::BlockCaptureInfo>
 method	metal2vulkan-runtime::Block::external_writes_done	pub fn external_writes_done(&self) -> Result<(), Error>
 method	metal2vulkan-runtime::Block::wait_until_ready	pub fn wait_until_ready(&self) -> Result<(), Error>
 method	metal2vulkan-runtime::BlockId::get	pub fn get(self) -> u32
@@ -6183,7 +6178,6 @@ method	metal2vulkan-runtime::DepthStencilState::descriptor	pub fn descriptor(&se
 method	metal2vulkan-runtime::DepthStencilState::precision_note	pub fn precision_note(&self) -> Option<PrecisionNote>
 method	metal2vulkan-runtime::Device::argument_buffers_support	pub fn argument_buffers_support(&self) -> ArgumentBuffersTier
 method	metal2vulkan-runtime::Device::buffer_alignment	pub fn buffer_alignment(&self) -> u64
-method	metal2vulkan-runtime::Device::buffer_device_address_capture_replay	pub fn buffer_device_address_capture_replay(&self) -> bool
 method	metal2vulkan-runtime::Device::counters	pub fn counters(&self) -> Counters
 method	metal2vulkan-runtime::Device::default_sample_positions	pub fn default_sample_positions(&self, count: u32) -> Result<Vec<SamplePosition>, Error>
 method	metal2vulkan-runtime::Device::dma_buf_granule	#[cfg(unix)] pub fn dma_buf_granule(&self) -> Option<u64>
@@ -6235,7 +6229,6 @@ method	metal2vulkan-runtime::Device::report_loss	pub fn report_loss(&self, loss:
 method	metal2vulkan-runtime::Device::supports_function_pointers	pub fn supports_function_pointers(&self) -> bool
 method	metal2vulkan-runtime::Device::supports_texture_sample_count	pub fn supports_texture_sample_count(&self, count: u32) -> bool
 method	metal2vulkan-runtime::Device::take_block	pub fn take_block(&self, class: MemoryClass, len: u64) -> Result<Block, Error>
-method	metal2vulkan-runtime::Device::take_block_replayed	pub fn take_block_replayed(&self, capture: memory::BlockCaptureInfo) -> Result<Block, Error>
 method	metal2vulkan-runtime::Device::texture_level_info	pub fn texture_level_info(&self, query: &TextureLevelQuery) -> TextureLevelInfo
 method	metal2vulkan-runtime::Device::translator	pub fn translator(&self) -> &metal2vulkan::device::Device
 method	metal2vulkan-runtime::Device::wait_idle	pub fn wait_idle(&self, timeout: Duration) -> Result<bool, Error>
@@ -6369,7 +6362,7 @@ method	metal2vulkan-runtime::RenderCommandEncoder::update_fence	pub fn update_fe
 method	metal2vulkan-runtime::RenderCommandEncoder::use_heap	pub fn use_heap(&mut self, heap: BlockId) -> Result<(), Error>
 method	metal2vulkan-runtime::RenderCommandEncoder::use_resource	pub fn use_resource(&mut self, resource: Resource<'_>, usage: ResourceUsage) -> Result<(), Error>
 method	metal2vulkan-runtime::RenderCommandEncoder::wait_for_fence	pub fn wait_for_fence(&mut self, fence: &Fence) -> Result<(), Error>
-method	metal2vulkan-runtime::RenderPassDescriptor::precision_note	pub fn precision_note(&self) -> Option<PrecisionNote>
+method	metal2vulkan-runtime::RenderPassDescriptor::precision_notes	pub fn precision_notes(&self) -> Vec<PrecisionNote>
 method	metal2vulkan-runtime::RenderPipelineDescriptor::fragment_writes_depth_unattached	pub fn fragment_writes_depth_unattached(&self, budget: &crate::Budget, entries: &StageEntries) -> Result<bool, Error>
 method	metal2vulkan-runtime::RenderPipelineDescriptor::new	pub fn new(vertex: StageSource) -> RenderPipelineDescriptor
 method	metal2vulkan-runtime::RenderPipelineDescriptor::reflection	pub fn reflection(&self, budget: &crate::Budget) -> Result<RenderPipelineReflection, Error>
@@ -7065,7 +7058,6 @@ struct	metal2vulkan-runtime::AllocationId	#[derive(Clone, Copy, Debug, PartialEq
 struct	metal2vulkan-runtime::AllocationInfo	#[derive(Clone, Copy, Debug)] #[non_exhaustive] pub struct AllocationInfo
 struct	metal2vulkan-runtime::BlitCommandEncoder	pub struct BlitCommandEncoder
 struct	metal2vulkan-runtime::Block	#[derive(Clone)] pub struct Block
-struct	metal2vulkan-runtime::BlockCaptureInfo	#[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct BlockCaptureInfo
 struct	metal2vulkan-runtime::BlockId	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)] pub struct BlockId(pub(crate) u32)
 struct	metal2vulkan-runtime::BlockInfo	#[derive(Clone, Copy, Debug)] #[non_exhaustive] pub struct BlockInfo
 struct	metal2vulkan-runtime::Buffer	#[derive(Clone)] pub struct Buffer
@@ -8689,7 +8681,7 @@ variant	metal2vulkan-runtime::Gap::StageSize	StageSize { weight: u64, cause: Sta
 variant	metal2vulkan-runtime::Gap::StorageElement	StorageElement { slot: Option<u32>, pixel_format: PixelFormat, case: StorageElementCase, backing: TextureBacking }
 variant	metal2vulkan-runtime::Gap::SurfaceUsage	SurfaceUsage { pixel_format: PixelFormat, missing: u32 }
 variant	metal2vulkan-runtime::Gap::SwizzledReadWrite	SwizzledReadWrite { slot: u32 }
-variant	metal2vulkan-runtime::Gap::TextureBufferSwizzle	TextureBufferSwizzle { pixel_format: PixelFormat }
+variant	metal2vulkan-runtime::Gap::TextureBufferSwizzle	TextureBufferSwizzle { pixel_format: PixelFormat, swizzle: TextureSwizzleChannels }
 variant	metal2vulkan-runtime::Gap::TextureBytes	TextureBytes { pixel_format: PixelFormat, cause: TextureBytesCause }
 variant	metal2vulkan-runtime::Gap::TextureCopy	TextureCopy { source: PixelFormat, destination: PixelFormat }
 variant	metal2vulkan-runtime::Gap::TextureFormat	TextureFormat { pixel_format: PixelFormat }
@@ -8740,11 +8732,9 @@ variant	metal2vulkan-runtime::Limit::LevelElements	LevelElements { max: u32 }
 variant	metal2vulkan-runtime::Limit::LodClampVariants	LodClampVariants { max: u32 }
 variant	metal2vulkan-runtime::Limit::MemoryAllocations	MemoryAllocations { max: u32 }
 variant	metal2vulkan-runtime::Limit::MeshThreadgroupThreads	MeshThreadgroupThreads { stage: Stage, size: [u32; 3], max: u32, limit: WorkGroupLimit, device: u32 }
-variant	metal2vulkan-runtime::Limit::NoCaptureReplay	NoCaptureReplay
 variant	metal2vulkan-runtime::Limit::NoExport	NoExport { handle: ExportHandle }
 variant	metal2vulkan-runtime::Limit::NoImport	NoImport { handle: ImportHandle }
 variant	metal2vulkan-runtime::Limit::ObjectThreadgroups	ObjectThreadgroups { groups: [u32; 3], max: u64 }
-variant	metal2vulkan-runtime::Limit::ReplayAddress	ReplayAddress { wanted: u64, address: u64 }
 variant	metal2vulkan-runtime::Limit::SparseAddressSpace	SparseAddressSpace { len: u64, live: u64, max: u64 }
 variant	metal2vulkan-runtime::Limit::TextureSamples	TextureSamples { sample_count: u32, counts: u32 }
 variant	metal2vulkan-runtime::Limit::TextureSize	TextureSize { extent: [u32; 3], layers: u32, max_extent: [u32; 3], max_layers: u32 }
@@ -8938,7 +8928,6 @@ variant	metal2vulkan-runtime::Refusal::PatchDraw	PatchDraw
 variant	metal2vulkan-runtime::Refusal::PatchDrawWithIndexType	PatchDrawWithIndexType { index_type: TessellationControlPointIndexType }
 variant	metal2vulkan-runtime::Refusal::PatchIndexBufferOffset	PatchIndexBufferOffset { offset: u64 }
 variant	metal2vulkan-runtime::Refusal::PointSizeTopology	PointSizeTopology { class: PrimitiveTopologyClass }
-variant	metal2vulkan-runtime::Refusal::ReplayRange	ReplayRange { offset: u64, len: u64, alloc_len: u64 }
 variant	metal2vulkan-runtime::Refusal::ResolveFormat	ResolveFormat { pixel_format: PixelFormat }
 variant	metal2vulkan-runtime::Refusal::ResolveTexture	ResolveTexture
 variant	metal2vulkan-runtime::Refusal::RestoreFenceRefused	RestoreFenceRefused { reason: &'static str }
@@ -9720,7 +9709,9 @@ variant	metal2vulkan::error::Cause::Format	Format(FormatCause)
 variant	metal2vulkan::error::Cause::Identity	Identity(IdentityCause)
 variant	metal2vulkan::error::Cause::Imageblocks	Imageblocks(ImageblockCause)
 variant	metal2vulkan::error::Cause::PartialThreadgroups	PartialThreadgroups(PartialThreadgroupsCause)
+variant	metal2vulkan::error::Cause::StageIo	StageIo(StageIoCause)
 variant	metal2vulkan::error::Cause::Tessellation	Tessellation(TessellationCause)
+variant	metal2vulkan::error::Cause::UnmatchedVarying	UnmatchedVarying(VaryingCause)
 variant	metal2vulkan::error::ComputePipelineProblem::MaxThreadsDiffer	MaxThreadsDiffer { specified: u32, max: u32 }
 variant	metal2vulkan::error::ComputePipelineProblem::MaxThreadsOverLimit	MaxThreadsOverLimit { max: u32, limit: u32 }
 variant	metal2vulkan::error::ConstantRecord::BlockAddress	BlockAddress
@@ -10033,6 +10024,17 @@ variant	metal2vulkan::error::RuntimeInput::TileAttachments	TileAttachments
 variant	metal2vulkan::error::RuntimeInput::UniformVaryings	UniformVaryings
 variant	metal2vulkan::error::RuntimeInput::VertexDescriptor	VertexDescriptor { attribute: u32 }
 variant	metal2vulkan::error::RuntimeInput::ViewportIndex	ViewportIndex
+variant	metal2vulkan::error::StageIoCause::AttributeClass	AttributeClass
+variant	metal2vulkan::error::StageIoCause::BuiltinInterpolation	BuiltinInterpolation
+variant	metal2vulkan::error::StageIoCause::BuiltinType	BuiltinType
+variant	metal2vulkan::error::StageIoCause::DuplicateKey	DuplicateKey
+variant	metal2vulkan::error::StageIoCause::ForeignBuiltin	ForeignBuiltin
+variant	metal2vulkan::error::StageIoCause::InterfaceType	InterfaceType
+variant	metal2vulkan::error::StageIoCause::NarrowSignedColor	NarrowSignedColor
+variant	metal2vulkan::error::StageIoCause::PulledWindow	PulledWindow
+variant	metal2vulkan::error::StageIoCause::RotatedFactorLane	RotatedFactorLane
+variant	metal2vulkan::error::StageIoCause::ZeroedColorFormat	ZeroedColorFormat
+variant	metal2vulkan::error::StageIoCause::ZeroedColorInput	ZeroedColorInput
 variant	metal2vulkan::error::TessellationCause::AttributeStep	AttributeStep
 variant	metal2vulkan::error::TessellationCause::Builtin	Builtin
 variant	metal2vulkan::error::TessellationCause::ControlPointInput	ControlPointInput
@@ -10043,6 +10045,10 @@ variant	metal2vulkan::error::TessellationCause::PatchStep	PatchStep
 variant	metal2vulkan::error::TessellationCause::SimdGroup	SimdGroup
 variant	metal2vulkan::error::TessellationCause::UncountedPatch	UncountedPatch
 variant	metal2vulkan::error::TessellationCause::VertexInput	VertexInput
+variant	metal2vulkan::error::VaryingCause::BitWidth	BitWidth
+variant	metal2vulkan::error::VaryingCause::ComponentCount	ComponentCount
+variant	metal2vulkan::error::VaryingCause::KeyUnwritten	KeyUnwritten
+variant	metal2vulkan::error::VaryingCause::NumericClass	NumericClass
 variant	metal2vulkan::error::VerifyError::Budget	Budget(Error)
 variant	metal2vulkan::error::VerifyError::ExceedsProfile	ExceedsProfile(Capability)
 variant	metal2vulkan::error::VerifyError::Rule	Rule(Violation)

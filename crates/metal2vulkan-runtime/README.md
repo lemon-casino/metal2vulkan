@@ -568,37 +568,17 @@ known gaps below).
 ### Replaying a block's address
 
 A device address a guest holds outlives nothing on a Mac: Metal gives no way to ask for a
-buffer's `gpuAddress` again in a later process. For a consumer that ends its process and starts
-another under the same guest (a VM's suspend and resume), rt takes a block of the pool again at
-the device address it had, through Vulkan's `bufferDeviceAddressCaptureReplay`. This holds only
-where the device reports that feature: device creation then enables it, and
-`Device::buffer_device_address_capture_replay` answers true. Mesa's RADV, ANV and NVK report it;
-lavapipe and KosmicKrisp do not.
+buffer's `gpuAddress` again in a later process. Nor does rt: it takes no block of the pool again
+at its device address in a later process, and device creation does not enable Vulkan's
+`bufferDeviceAddressCaptureReplay` (the known gaps of memory blocks below say why).
 
-- On such a device every allocation of the pool, and the `VkBuffer` that spans it, is made with
-  the capture-replay flags (`VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT`,
-  `VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT`), and keeps its opaque capture addresses.
-  An imported or exported block, an allocation of its own outside the pool, and every allocation
-  of the runtime's own (a texture's, the staging region, the parameter ring) are made without
-  them.
-- `Block::capture_info` reads a block's `BlockCaptureInfo`: its class, its allocation's length,
-  its offset there, its length, its device address and its allocation's two opaque capture
-  addresses. It is plain data, which the consumer keeps across the process's end.
-- `Device::take_block_replayed(capture)`, on a later device of the same physical device and
-  driver, takes a block of the capture's class and length at the capture's offset in an
-  allocation of the capture's length: in an allocation of this device already at that device
-  address, or in one it makes with the capture's opaque addresses
-  (`VkMemoryOpaqueCaptureAddressAllocateInfo`, `VkBufferOpaqueCaptureAddressCreateInfo`).
-- `Device::wait_idle(timeout)` is the wait before the consumer reads its blocks out: true once
+- `Device::wait_idle(timeout)` is the wait before a consumer reads its blocks out: true once
   every command buffer committed is no longer in flight and every upload recorded has completed
   on the GPU, waited on the runtime's own completion with nothing stopped; false where the
   timeout passed first, a command buffer still held (on an event's value, or for room in its
   queue) or running. It is refused in a scheduled handler, and in a completed handler or a
   listener while work is in flight; it answers the loss on a lost device, and `Error::Quiesced`
   after a quiesce.
-- The block's bytes are not kept: the consumer copies them out before the process ends and back
-  in after the replay. Nor is anything but the pool's blocks: a texture's image, a sampler state
-  and every other object is made again by the consumer, and its resource ID is a new one.
 
 ### The consumer's mappings
 
@@ -1804,6 +1784,24 @@ exported block, an exported surface in either form, and a Direct3D 11 import.
   except the 780M's first in a process. `Metrics::long_take_zero_writes` counts the zeroing of takes
   past the 16 MiB unit. The runtime does not use `VK_EXT_zero_initialize_device_memory`: under RADV
   (Mesa 26.2.6) an RX 7900 XTX's memory allocated with its flag read other processes' bytes.
+- rt takes no block of the pool again at its device address in a later process (Replaying a
+  block's address), and no allocation carries a capture-replay flag. A replay needs
+  `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT` on every allocation a guest's buffer
+  lies in, and a texture over a buffer is a linear image bound over that buffer's memory. On an
+  RTX 2080 (NVIDIA 620.70.06), where a linear image and a buffer are bound over the same range of
+  memory allocated with that flag, and the range is written through the buffer, a copy out of the
+  image reads bytes other than the buffer holds. In a standalone Vulkan program (a 64x64
+  `R8G8B8A8_UNORM` linear image, row pitch 256, its range filled through a buffer that spans the
+  allocation) that happened in 27 of 9,600 iterations: the image's read held the fill only in bytes
+  64 to 127 of each 256-byte row of the pages it got wrong, while the buffer's read of the range
+  held it in every iteration. Without the flag it happened in none of 9,600, and with the flag but
+  no buffer bound over the image's range while the image lives, in none of 28,800. In whole runs
+  of the conformance replay on that card, the case fresh-texture-over-buffer-private read other
+  bytes in none of 6 with the device feature `bufferDeviceAddressCaptureReplay` enabled and no flag
+  on any allocation, in 4 of 6 with the memory's flag on every allocation of the pool, and in 4 of
+  6 with `VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT` on their buffers as well. With the
+  flags the case also read other bytes on an RTX 3090 (NVIDIA 620.70.06), and not on an RTX 5080
+  (NVIDIA 615.71.09).
 
 ## Set 1 and index grants
 
@@ -2562,6 +2560,40 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   the padded formats is measured (the conformance ledger's eleven `padded-fetch-*` rows), with no
   lane until a guest meets it; Metal's read of the bfloat formats and the `_sRGB` twins is
   unmeasured.
+- A single-sample colour render target of a format that has a word layout
+  (`metal::format::WordAttachment::layout`: `RGB9E5Float`, the packed 16-bit `B5G6R5Unorm`,
+  `A1BGR5Unorm`, `ABGR4Unorm`, `BGRA4Unorm` and `BGR5A1Unorm`, and the 8-bit sRGB `R8Unorm_sRGB`
+  and `RG8Unorm_sRGB`), on a device that samples the format's own Vulkan format, offers no colour
+  attachment of it and renders the word's unsigned integer format (`WordAttachment::of`), renders
+  through a view of its word. Its image keeps its own format, which its sampled views, copies and
+  blits take, lists the word's format (`R32_UINT`, `R16_UINT` or `R8_UINT`, of the same
+  compatibility class), and is made with `VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT` and
+  `VK_IMAGE_CREATE_EXTENDED_USAGE_BIT`; a pass's attachment of it is a view of the word, into which
+  the translator's pipeline writes Metal's word and a `Clear` writes the word of Metal's clear.
+  On such a device every single-sample texture of the format whose usage has `RenderTarget`
+  (Metal's unknown usage among them) takes the two flags, sampled or not, and their cost on its
+  sampled reads is unmeasured on every device. An `R8Unorm_sRGB` clear stores the 8-bit codes of the sRGB transfer of each channel in
+  `f64`, where Metal's clear encodes through its twelve-bit table: the two may store different
+  codes, unmeasured (`PrecisionNote::DeviceColorConversion`, which
+  `RenderPassDescriptor::precision_notes` announces for a pass that clears such a target). On such a device these stay refused, each by its typed cause:
+  - a multisampled texture of such a format, and so its resolve: `Gap::TextureFormat` (the
+    device's image of a format without the colour attachment feature takes one sample alone);
+  - an `RG8Unorm_sRGB` render target on a device that holds no `R8G8_SRGB` image (it holds a
+    sampled texture of the format in its UNORM twin, as every NVIDIA venue does), and both 8-bit
+    sRGB formats on lavapipe, which holds neither image: `Gap::TextureFormat`;
+  - an `R8Unorm_sRGB` view of an `R8Unorm` render target the device renders in its own format:
+    `Gap::TextureView` of `PixelFormat`, as its image lists no format its attachment would not
+    render (`Gap::TextureFormat` where the device holds no `R8_SRGB` image);
+  - a render pipeline that blends into a word attachment, but with factors one and zero, added,
+    writes some of its channels, or covers by its alpha at attachment 0: the translator's refusal
+    of the device's lack of the format (`Error::Translation`, `Unsupported` of `Format`);
+  - a fragment function's read (`[[color(n)]]`) of a word attachment: the translator's
+    `NotImplemented(Format)`;
+  - a shader write of such a texture where the device does not store its own format:
+    `Gap::StorageElement` (below); no storage view is made of the word;
+  - an imported, exported or surface plane of such a format that would render through its word,
+    which no plane's image lists: `Gap::TextureFormat`.
+  Trigger: a guest's walk or kept stream on such a device that meets one of them.
 - Every `float` or `half` sample, gather and read under the identity domains runs the
   extended-range decode's test for `RGB10A8_2P_XR10`: four instructions at a texture slot, once a
   binding in the function's first block, and five at each heap element's site. On a recorded
@@ -2592,12 +2624,24 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   (`every_device_reads_a_two_plane_texture_made_after_its_dispatch_without_its_plane`). A texture
   bound at a slot is bound when the work is encoded, so a slot meets no such edge. Trigger: a
   guest's walk or kept stream that makes such a texture after encoding the work that reads it.
-- A texture buffer with a swizzle other than each channel's own is `Gap::TextureBufferSwizzle`:
-  Metal applies it to the reads, and neither a buffer view nor a `gpuResourceID` carries one.
-- A view of a texture buffer (`newTextureViewWithPixelFormat:` and its kin) is `Gap::TextureView`
-  of `TextureViewKind::TextureBuffer`, and a blit copy of one is `Gap::TextureCopy` between
-  textures and `Gap::TextureBytes` with a buffer: no copy reads a buffer view, and none is built
-  as the buffer copy it would be.
+- A texture buffer made with a swizzle, or a view of one made with one, whose swizzle changes its
+  format's read is `Gap::TextureBufferSwizzle`, which names the swizzle: Metal applies a texture
+  buffer's swizzle to every read, past its width included, a view's in place of its parent's, and
+  neither a buffer view nor a `gpuResourceID` carries one. A swizzle that leaves the read
+  unchanged is built on both, as the texture buffer's own read: each channel from itself, or from
+  a source that reads the same constant where the format lacks the channel
+  (`metal::format::swizzle_reads_unchanged`; for `R32Sint`, red from red, green and blue each
+  from zero, green or blue, alpha from one or alpha; for a format of four channels, the identity
+  alone). A swizzle that changes the read would take the shader's texture-buffer read applying
+  it, carried in the resource ID's word, at every such read on every device, or a second shader
+  form; neither is built.
+- A view of a texture buffer (`newTextureViewWithPixelFormat:` and its kin) of its own pixel
+  format as a texture buffer is a second texture buffer over the same bytes, in the form the
+  texture buffer holds them, with its own buffer view and index and nothing copied. One in
+  another pixel format or texture type is `Gap::TextureView` of `TextureViewKind::TextureBuffer`:
+  its texels are read through a buffer view of the texture buffer's own format, and another
+  format would be a buffer view over the same bytes in that format's own form (its own view or
+  words), which is not built.
 - A texture buffer's answer, a heap's size and alignment of one included, follows the format's
   texel-buffer features, so devices differ by that query, not by form: `BGRA4Unorm`
   (`A4R4G4B4_UNORM_PACK16`), which has no word layout, is one on the Iris Xe's ANV, whose buffer
@@ -5657,7 +5701,7 @@ cache is answered compile-required on both.
   keeps them: a rendering the encoder ends early and begins again resolves again as it ends, and
   its last resolve holds the whole pass. A color attachment resolves by `AVERAGE`, the mode
   Vulkan requires of a float, normalized or sRGB format, under the static note
-  `PrecisionNote::DeviceRoundedResolve` (`RenderPassDescriptor::precision_note`) on every device:
+  `PrecisionNote::DeviceRoundedResolve` (`RenderPassDescriptor::precision_notes`) on every device:
   the device rounds the average, and decodes and encodes an sRGB channel, by its own rules. A
   depth attachment resolves by its `depth_resolve_filter`: `Sample0` by
   `VK_RESOLVE_MODE_SAMPLE_ZERO_BIT`, which Vulkan requires, and `Min` and `Max` by their modes
@@ -5931,15 +5975,26 @@ cache is answered compile-required on both.
   Where the draw reads what the shadow does not hold, the rendering ends, one barrier orders every
   earlier command before the copies and moves what they copy to the transfer layouts, the copies
   are recorded (`Metrics::attachment_read_copies` and `attachment_read_copy_bytes`), one barrier
-  moves it all back, and the rendering begins again. Their bytes are parted by read, at the
-  fragment's own pixel or of all a texture reaches (`attachment_read_copy_bytes_own_pixel` and
-  `attachment_read_copy_bytes_whole_texture`), and by when they come: the pass's first copy into
-  the shadow, the first after a memory barrier left it holding nothing, or a read past what it
+  moves it all back, and the rendering begins again. A memory barrier after draws, or a draw
+  that fetches a colour attachment after draws, leaves what the shadow holds out of date only
+  where those draws rendered since the last such barrier: the bounds of the scissors each draw
+  records, on the attachment's level and layer, at most eight areas a shadow, past them the one
+  area bounding them. The next draw that reads the image copies what it reads of those areas,
+  beside what it reads past what the shadow holds. Until the next such barrier, a draw that
+  reads inside what a copy since it brought up to date copies nothing of those areas there again
+  (at most eight such areas a shadow, past them the oldest forgotten). Where a draw since the barrier may have
+  written the image other than as its attachment (it writes memory, or executes an indirect
+  command buffer), or the pass copied into memory outside its draws or resolves into the image,
+  the barrier leaves the shadow holding nothing, and the next draw that reads the image copies
+  all it reads again. The bookkeeping is a rectangle a draw for each shadow of its pass, in a
+  pass whose draws read an attachment through a shadow alone. A draw's copies into one shadow
+  share no texel: where two would, the area bounding both is copied once. Their bytes are parted
+  by read, at the fragment's own pixel or of all a texture reaches
+  (`attachment_read_copy_bytes_own_pixel` and `attachment_read_copy_bytes_whole_texture`), and by
+  when they come: the pass's first copy into the shadow, what a memory barrier left out of date
+  (or, where it left the shadow holding nothing, all the next draw reads), or a read past what it
   holds (`attachment_read_copy_bytes_first_in_pass`, `attachment_read_copy_bytes_after_barrier`
-  and `attachment_read_copy_bytes_beyond_held`). A narrower form, whose memory barrier forgets
-  only the rectangle bounding the scissors of the pass's draws, is not taken: on Intel's Windows
-  driver (101.2145) for the UHD Graphics 630, Windows 11, it would have removed 42.4% of these
-  bytes over a desktop boot and 25.6% over a 40 s 1080p H.264 playback. A slot the fragment
+  and `attachment_read_copy_bytes_beyond_held`). A slot the fragment
   function reads only at its own pixel reads the draw's scissor, a pixel wider each way, clamped
   into its level; any other slot reads every level and layer its texture reaches. What is new to the shadow is copied as one
   area where it is one (a wider scissor's band), else as the whole read, with no look-ahead. At the
@@ -6386,6 +6441,14 @@ cache is answered compile-required on both.
   resolve of the samples the attachment held there. The same pass under `Clear` resolved the clear
   value into the whole 600 by 600 resolve texture, where here it reaches the band alone, as with the
   whole-level clear above.
+- A `Clear` load of a colour attachment of a unorm, snorm or sRGB format stores the device's
+  conversion of the clear colour's `float`: Vulkan lets it store either code nearest the value
+  and encodes an sRGB channel by the device's own transfer, where Metal stores its own clear's
+  code, which is unmeasured, at a tie between two codes and through its twelve-bit sRGB table
+  (`PrecisionNote::DeviceColorConversion`, which `RenderPassDescriptor::precision_notes` announces
+  for such a pass, decided by its descriptor). Two clears of the same kind carry no note yet: a
+  `Depth16Unorm` depth clear, which Vulkan converts the same way, and a clear of a half-float or
+  small-float colour channel, which the device narrows from `f32` by its own rounding.
 - A `DontCare` store action stores (`VK_ATTACHMENT_STORE_OP_STORE`), as `Store` does, and so
   does an `Unknown` one. Vulkan fixes a rendering's store operation as the rendering begins, and
   a pass may become several renderings: it ends its rendering before the encoder ends and begins
@@ -6438,8 +6501,10 @@ cache is answered compile-required on both.
 - On a device that does not report `attachmentFeedbackLoopLayout` (expected of the UHD 630
   among the lab's, Windows driver 101.2145: no public report of that card on Windows lists
   `VK_EXT_attachment_feedback_loop_layout`), a draw reads an attachment through a copy into the image's shadow, which Metal does not make: at
-  the pass's first draw that reads the image, at the first after a memory barrier after draws,
-  and where a draw reads what the shadow does not hold, the rendering ended and begun again
+  the pass's first draw that reads the image, at the first after a memory barrier after draws, of
+  what it reads of what those draws rendered (of all it reads where one may have written the
+  image other than as its attachment), and where a draw reads what the shadow does not hold, the
+  rendering ended and begun again
   around the copies and their two barriers; where the draw is the pass's first and reads only
   what its pass cleared, a clear of the shadow takes the copies' place, except through a view of
   another format than its texture's, whose shadow keeps the texture's format. Its cost, measured on the

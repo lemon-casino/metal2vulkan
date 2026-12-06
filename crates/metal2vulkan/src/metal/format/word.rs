@@ -3,9 +3,12 @@
 //! A device may hold a format's image, and sample it, but not render into it: the RTX 5080 has
 //! `R5G5B5A1_UNORM_PACK16` and `R4G4B4A4_UNORM_PACK16` images without `COLOR_ATTACHMENT`, and
 //! `R8_SRGB` and `E5B9G9R9_UFLOAT_PACK32` without it (`R8G8_SRGB` it holds no image of: the runtime
-//! holds such a texture in its UNORM twin). Such a texture's image is made mutable, with extended
-//! usage, and its attachment is a view of the same bits as the unsigned integer format of its word
-//! ([`WordAttachment::word_format`]), which every Vulkan device renders. The fragment function
+//! holds a sampled texture of it in its UNORM twin, and refuses a render target of it, having no
+//! image of its own format to view as the word). A single-sample render target of such a format
+//! is held in an image of its own format, made mutable, with extended usage, listing the word's
+//! format, and its attachment is a view of the same bits as the unsigned integer format of its word
+//! ([`WordAttachment::word_format`], of the format's compatibility class), which every Vulkan
+//! device renders (the runtime's image plan). The fragment function
 //! writes its output's word (`LoweringInputs::word_colors`): the word Metal stores, but an 8-bit
 //! sRGB format's codes, which are the device's encode (below); and a clear writes the word of
 //! Metal's clear (the runtime's clear values). The texture's other views read the same bits.
@@ -34,7 +37,12 @@
 //! NaN 0), the shared exponent from the largest, and every mantissa truncated (the rule of its
 //! kernel writes). Its store of a `half` output rounds the mantissas half up, raising the exponent
 //! where the largest reaches 512, from the `float` the `half` was converted from (Metal's compiler
-//! folds the conversion into the store): that store is not built.
+//! folds the conversion into the store), and from the `half` itself where the function loads it,
+//! with fast math and without it alike (the conformance cases `shared-exponent-draw-converted`,
+//! `-loaded` and their `-safe` twins on an Apple M3 Max under macOS 27.0.1: every word of 65,536
+//! draws each; the rounding of the converted `half` instead differs at 29,601 of them, and
+//! `shared-exponent-draw-float`'s `float` outputs truncate at every one). The fragment function's
+//! encode stores that word (`lower::stage_io::word_color`).
 //!
 //! A blend of factors one and zero, added, stores the same (Metal's draws through it matched too).
 //! The device blends no such view, resolves none, and reads none as the format's input attachment:
@@ -42,8 +50,9 @@
 //! channels is refused as the device lacking the format's attachment, as without the view. A fragment function's color input of a word attachment is
 //! `NotImplemented(Format)`.
 //!
-//! A multisampled texture of such a format is held in the word's format where the device renders
-//! that at the texture's count (the runtime's image plan), so every sample holds Metal's word.
+//! A multisampled texture of such a format is not made: an image of a format without the colour
+//! attachment feature takes one sample alone (Vulkan's image format query), and the runtime does
+//! not hold one in the word's format, so it is refused as the device lacking the format.
 
 use crate::device::requirements::FormatUsage;
 use crate::device::DeviceProfile;
@@ -355,6 +364,23 @@ mod tests {
         }
         // The two rules are told apart: the `f32` quotient is Metal's value at 0 and 1 alone.
         assert_eq!(unlike_the_quotient, 14);
+    }
+
+    /// A word's format is of the class of the format's own (`VUID-VkImageCreateInfo-pNext-06722`),
+    /// so the texture's image lists it and its attachment views the image as it.
+    #[test]
+    fn each_word_shares_its_formats_class() {
+        let class = |f: vk::Format| f.block().expect("a format of one block").class;
+        let mut words = 0;
+        for &pf in PixelFormat::ALL {
+            let Some(word) = WordAttachment::layout(pf) else {
+                continue;
+            };
+            let own = super::super::direct_format(pf).expect("a word format's own Vulkan format");
+            assert_eq!(class(own), class(word.word_format()), "{pf:?}");
+            words += 1;
+        }
+        assert_eq!(words, 8);
     }
 
     #[test]

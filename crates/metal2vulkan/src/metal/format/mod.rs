@@ -2340,9 +2340,11 @@ pub(crate) enum WriteConversion {
 /// `half` first explains none of those legs: an `ABGR4Unorm` or `BGRA4Unorm` red of 0.0333404541
 /// stores 0, not 1. The only ties these five formats reach round the same to nearest even and away
 /// from zero, so this measurement does not separate the two; `A1BGR5Unorm`'s 1-bit alpha of 0.5,
-/// which stores 0, is what does. `RGB9E5Float` was measured only with equal
-/// channels: its conversion stays unmeasured. `ARGB8Unorm` converts as `RGBA8Unorm` and stores the
-/// codes rotated. `None` for a format that is no color attachment.
+/// which stores 0, is what does. `RGB9E5Float` takes no channel rule, its channels sharing one
+/// exponent: Metal's word is measured (`word`'s module docs), and an attachment the device renders
+/// itself stores the device's conversion of the output (`Unmeasured`), which truncates a `half`
+/// output Metal rounds (`PrecisionNote::DeviceColorConversion`). `ARGB8Unorm` converts as
+/// `RGBA8Unorm` and stores the codes rotated. `None` for a format that is no color attachment.
 pub(crate) fn write_conversion(pf: PixelFormat) -> Option<WriteConversion> {
     use ChannelWrite as C;
     use PixelFormat as P;
@@ -2407,6 +2409,28 @@ pub(crate) fn write_conversion(pf: PixelFormat) -> Option<WriteConversion> {
         }
     };
     Some(WriteConversion::Rules(rules))
+}
+
+/// Whether a color attachment of `pf` has a unorm, snorm or sRGB channel (a `Unorm`, `HalfUnorm`,
+/// `Snorm` or `Srgb` [`ChannelWrite`] rule of its color writes): one whose stored code a render
+/// pass's clear takes from the device's conversion of the clear colour's `float`, which Vulkan
+/// lets be either code nearest the value (`convertFloatToUint`, `convertFloatToInt`), and, for an
+/// sRGB channel, the device's own encoding. `false` for a float, integer, extended-range, YCbCr,
+/// depth or stencil format, and for one that is no color attachment.
+pub fn normalized_color(pf: PixelFormat) -> bool {
+    let normalized = |rule: &ChannelWrite| {
+        matches!(
+            rule,
+            ChannelWrite::Unorm { .. }
+                | ChannelWrite::HalfUnorm { .. }
+                | ChannelWrite::Snorm { .. }
+                | ChannelWrite::Srgb
+        )
+    };
+    matches!(
+        write_conversion(pf),
+        Some(WriteConversion::Rules(rules)) if rules.iter().flatten().any(normalized)
+    )
 }
 
 /// Whether an out-of-bounds `read` of a texture (or texture buffer) of `pf` reads alpha 1 rather
@@ -2635,6 +2659,47 @@ pub(crate) fn channels(pf: PixelFormat) -> Option<[bool; 4]> {
         _ => color_output_components(pf)?,
     };
     Some([color >= 1, color >= 2, color >= 3, alpha])
+}
+
+/// Whether a read of a colour texture of `pf` through `swizzle` reads what a read through each
+/// channel's own does, at every texel, past the texture's extent included: each channel takes
+/// itself, or, where `pf` lacks it, a source that reads the same constant there: `Zero` or a colour
+/// channel `pf` lacks for a red, green or blue it lacks (each reads 0), `One` for an alpha it lacks
+/// (each reads 1), as Metal reads each channel a format lacks at every texel (MSL 4.1 sections
+/// 2.9.1 and 6.13). For `R32Sint` that is red from red, green and blue each from `Zero`, green or
+/// blue, and alpha from `One` or alpha; for a format of four channels, the identity alone. `false`
+/// for any other swizzle of a format of no stated channels (a depth or stencil format, the
+/// placeholders).
+pub fn swizzle_reads_unchanged(pf: PixelFormat, swizzle: TextureSwizzleChannels) -> bool {
+    use crate::metal::TextureSwizzle as S;
+    if swizzle == TextureSwizzleChannels::DEFAULT {
+        return true;
+    }
+    let Some(present) = channels(pf) else {
+        return false;
+    };
+    // What a source reads: the channel it names where `pf` holds it, else the constant 0 (a colour
+    // channel it lacks, or `Zero`) or 1 (an alpha it lacks, or `One`).
+    let read = |source: S| {
+        let channel = match source {
+            S::Zero => return Err(0),
+            S::One => return Err(1),
+            S::Red => 0,
+            S::Green => 1,
+            S::Blue => 2,
+            S::Alpha => 3,
+        };
+        match (present[channel], channel) {
+            (true, _) => Ok(channel),
+            (false, 3) => Err(1),
+            (false, _) => Err(0),
+        }
+    };
+    let own = [S::Red, S::Green, S::Blue, S::Alpha];
+    let taken = [swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha];
+    own.into_iter()
+        .zip(taken)
+        .all(|(own, taken)| read(own) == read(taken))
 }
 
 /// The non-storage format usages a texture created with Metal `usage` needs: `ShaderRead` →

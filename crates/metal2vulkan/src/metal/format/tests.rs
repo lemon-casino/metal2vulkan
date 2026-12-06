@@ -2801,6 +2801,39 @@ fn the_srgb_straggler_is_held_for_copies_alone_and_keeps_its_footprint() {
 /// one asserted here. That is the measurement, not a restatement of the rule: a red of
 /// `0.0333404541` is half 0.033325195, whose product with 15 is 0.49988, which stores 0, while the
 /// exact product 0.50011 would store 1.
+/// A color attachment whose clear the device converts into a unorm, snorm or sRGB code is
+/// `normalized_color`: the 8-, 10- and 16-bit unorm formats, the packed ones, `A8Unorm`, the snorm
+/// formats and the sRGB ones. A float, integer, extended-range or depth format is not.
+#[test]
+fn normalized_colors_are_the_unorm_snorm_and_srgb_attachments() {
+    use PixelFormat as P;
+    for pf in [
+        P::RGBA8Unorm,
+        P::BGRA8Unorm,
+        P::RGBA8UnormSRGB,
+        P::R8UnormSRGB,
+        P::RGBA16Unorm,
+        P::RGB10A2Unorm,
+        P::B5G6R5Unorm,
+        P::A8Unorm,
+        P::RG8Snorm,
+    ] {
+        assert!(normalized_color(pf), "{pf:?}");
+    }
+    for pf in [
+        P::RGBA16Float,
+        P::RGBA32Float,
+        P::RG11B10Float,
+        P::RGB9E5Float,
+        P::RGBA8Uint,
+        P::BGR10XR,
+        P::Depth16Unorm,
+        P::Depth32Float,
+    ] {
+        assert!(!normalized_color(pf), "{pf:?}");
+    }
+}
+
 #[test]
 fn the_packed_four_bit_straggler_converts_writes_through_a_half() {
     use super::word::half_unorm_code;
@@ -2902,4 +2935,51 @@ fn views_follow_metals_compatibility_rules() {
     ] {
         assert!(!views_with_usage(pf, view), "{pf:?} as {view:?}");
     }
+}
+
+/// Every swizzle of `R32Sint` that reads as the identity (18 of the 1296), of `RG16Uint` (4), of
+/// `A8Unorm` (64) and of a format of four channels (the identity alone); a depth format takes the
+/// identity alone. A swizzle that reads unchanged leaves the resource ID's word unchanged, so a
+/// texture buffer read through one has its unswizzled word.
+#[test]
+fn a_swizzle_reads_unchanged_where_each_channel_reads_its_own_value() {
+    use crate::metal::resource_word::TextureWord;
+    use crate::metal::TextureSwizzle as S;
+    use PixelFormat as P;
+    let sources = [S::Zero, S::One, S::Red, S::Green, S::Blue, S::Alpha];
+    let every: Vec<TextureSwizzleChannels> = (0..6usize.pow(4))
+        .map(|k| {
+            let pick = |at: u32| sources[k / 6usize.pow(at) % 6];
+            TextureSwizzleChannels::new(pick(0), pick(1), pick(2), pick(3))
+        })
+        .collect();
+    let unchanged = |pf| -> Vec<TextureSwizzleChannels> {
+        (every.iter().copied())
+            .filter(|&s| swizzle_reads_unchanged(pf, s))
+            .collect()
+    };
+    let r32 = unchanged(P::R32Sint);
+    assert_eq!(r32.len(), 18, "{r32:?}");
+    for s in &r32 {
+        assert_eq!(s.red, S::Red, "{s:?}");
+        assert!(matches!(s.green, S::Zero | S::Green | S::Blue), "{s:?}");
+        assert!(matches!(s.blue, S::Zero | S::Green | S::Blue), "{s:?}");
+        assert!(matches!(s.alpha, S::One | S::Alpha), "{s:?}");
+    }
+    assert_eq!(unchanged(P::RG16Uint).len(), 4);
+    assert_eq!(unchanged(P::A8Unorm).len(), 64);
+    for pf in [P::RGBA8Unorm, P::BGRA8Unorm, P::RGBA32Sint, P::Depth32Float] {
+        assert_eq!(unchanged(pf), [TextureSwizzleChannels::DEFAULT], "{pf:?}");
+    }
+    let mut checked = 0;
+    for &pf in PixelFormat::ALL {
+        let Some(own) = TextureWord::of(pf, TextureSwizzleChannels::DEFAULT) else {
+            continue;
+        };
+        for s in unchanged(pf) {
+            assert_eq!(TextureWord::of(pf, s), Some(own), "{pf:?} through {s:?}");
+            checked += 1;
+        }
+    }
+    assert!(checked > PixelFormat::ALL.len(), "{checked}");
 }

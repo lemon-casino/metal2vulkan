@@ -10,6 +10,7 @@ use std::collections::BTreeSet;
 use super::*;
 use crate::device::derive::vk_stage;
 use crate::device::subgroup::SubgroupRequirement;
+use crate::error::{Cause, Needs, RefusalBasis, VaryingCause};
 use crate::library::FunctionCompileKey;
 use crate::lower::push::MOST_BYTES as MOST;
 use crate::pipeline::artifact::{Reconvergence, StrategyCensus};
@@ -52,6 +53,16 @@ pub(super) fn io_ty(numeric: IoNumeric, components: u8) -> IoType {
         components,
         source_bits: 32,
     }
+}
+
+/// `Unsupported{UnmatchedVarying}` needing `needs`, naming `cause`.
+pub(super) fn unmatched(needs: Needs, cause: VaryingCause) -> Error {
+    Unsupported {
+        needs,
+        cause: Some(Cause::UnmatchedVarying(cause)),
+        ..Unsupported::not_representable(Feature::UnmatchedVarying)
+    }
+    .into()
 }
 
 /// Vertex attribute `index`, fetched by fixed-function vertex input.
@@ -779,13 +790,23 @@ fn a_mesh_pipelines_fragment_reads_its_primitive_outputs_per_primitive() {
         stage_io(vec![], vec![varying("weight", f4, None)]),
     );
     needs(link(&[&v, &f], &render(), &p));
-    // An input the mesh function does not write, or writes with another type.
-    for input in [varying("other", f4, SMOOTH), varying("id", f4, flat)] {
-        let primitive: &[&str] = if input.key == key("id") { &["id"] } else { &[] };
+    // An input the mesh function does not write, or writes with another type, names how it
+    // differs: the key, then the numeric class, the width and the count.
+    let mut h4 = f4;
+    h4.source_bits = 16;
+    let f2 = io_ty(IoNumeric::Float, 2);
+    for (name, ty, primitive, cause) in [
+        ("other", f4, &[][..], VaryingCause::KeyUnwritten),
+        ("id", f4, &["id"][..], VaryingCause::NumericClass),
+        ("weight", h4, &["weight"][..], VaryingCause::BitWidth),
+        ("weight", f2, &["weight"][..], VaryingCause::ComponentCount),
+    ] {
+        let input = varying(name, ty, flat);
         let r = link(&[&m, &fragment(vec![input], primitive)], &mesh, &p);
         assert_eq!(
             r.err(),
-            Some(Unsupported::not_representable(Feature::UnmatchedVarying).into())
+            Some(unmatched(Needs::NotRepresentable, cause)),
+            "{name}: {cause:?}"
         );
     }
 }
@@ -806,8 +827,8 @@ fn behind_the_agx_flag_a_narrower_input_takes_its_output_s_location() {
     let [f2, f4] = [2, 4].map(|n| io_ty(IoNumeric::Float, n));
     let [u1, u2, u3] = [1, 2, 3].map(|n| io_ty(IoNumeric::Uint, n));
     let flat = Some(Interpolation::Flat);
-    let link_error: Error = Unsupported::not_representable(Feature::UnmatchedVarying).into();
-    let gap: Error = Unsupported::not_implemented(Feature::UnmatchedVarying).into();
+    let link_error = unmatched(Needs::NotRepresentable, VaryingCause::ComponentCount);
+    let gap = unmatched(Needs::NotImplemented, VaryingCause::ComponentCount);
     let producer = |stage: Stage, outputs: Vec<IoVariable>, flagged: bool| {
         let mut io = stage_io(vec![], outputs);
         io.mismatched_component_counts = flagged;
@@ -876,13 +897,65 @@ fn behind_the_agx_flag_a_narrower_input_takes_its_output_s_location() {
             Some(gap.clone())
         );
     }
-    // Behind the flag: another numeric class, or a key the vertex function does not write.
-    for input in [varying("v", u2, flat), varying("w", f2, SMOOTH)] {
+    // Behind the flag: another numeric class, another width, or a key the vertex function does
+    // not write, each named.
+    let mut h2 = f2;
+    h2.source_bits = 16;
+    for (input, cause) in [
+        (varying("v", u2, flat), VaryingCause::NumericClass),
+        (varying("v", h2, SMOOTH), VaryingCause::BitWidth),
+        (varying("w", f2, SMOOTH), VaryingCause::KeyUnwritten),
+    ] {
         assert_eq!(
             link(&[&vs, &fragment(vec![input], false)], &render(), &p).err(),
-            Some(link_error.clone())
+            Some(unmatched(Needs::NotRepresentable, cause)),
+            "{cause:?}"
         );
     }
+}
+
+/// Metal's own link error, each of the four ways the conformance case `unmatched-varyings` reads
+/// a vertex function's `float4` otherwise (an `int4`, a `half4`, a `float2`, an unwritten key),
+/// is Metal's refusal (`MetalMeasured`), not a device's lack; a wider input behind a vertex
+/// function whose module states `agx.allow_mismatched_component_counts`, which Metal links and a
+/// vertex function compiled alone does not, is this translator's gap (`Ours`).
+#[test]
+fn metals_link_errors_are_metals_and_the_flagged_count_is_ours() {
+    let p = profile("lavapipe");
+    let [f2, f4] = [2, 4].map(|n| io_ty(IoNumeric::Float, n));
+    let mut h4 = f4;
+    h4.source_bits = 16;
+    let vertex = |ty: IoType, flagged: bool| {
+        let mut io = stage_io(vec![], vec![varying("v", ty, None)]);
+        io.mismatched_component_counts = flagged;
+        with_io(Stage::Vertex, io)
+    };
+    let basis = |vs: &FunctionArtifact, input: IoVariable| {
+        let fs = with_io(
+            Stage::Fragment,
+            stage_io(vec![input], vec![color(0, 0, f4)]),
+        );
+        let refused = link(&[vs, &fs], &render(), &p).expect_err("refused");
+        refused.basis()
+    };
+    let flat = Some(Interpolation::Flat);
+    for input in [
+        varying("v", io_ty(IoNumeric::Sint, 4), flat),
+        varying("v", h4, SMOOTH),
+        varying("v", f2, SMOOTH),
+        varying("w", f4, SMOOTH),
+    ] {
+        let name = input.key.clone();
+        assert_eq!(
+            basis(&vertex(f4, false), input),
+            Some(RefusalBasis::MetalMeasured),
+            "{name:?}"
+        );
+    }
+    assert_eq!(
+        basis(&vertex(f2, true), varying("v", f4, SMOOTH)),
+        Some(RefusalBasis::Ours)
+    );
 }
 
 /// An acceleration structure binding is an `ACCELERATION_STRUCTURE_KHR` descriptor fed by its
@@ -1271,12 +1344,15 @@ fn locations_follow_the_stage_io_contract() {
     let alone = link(&[&fs], &LinkInputs::standalone(), &p).expect("alone");
     assert_eq!(alone.table.locations[&key("c")], (0, 0));
     assert_eq!(alone.table.locations[&key("a")], (1, 0));
-    // A missing producer or a type mismatch is Metal's link error.
-    for input in [varying("zz", f4, SMOOTH), varying("c", f4, SMOOTH)] {
+    // A missing producer or a type mismatch is Metal's link error, naming which.
+    for (input, cause) in [
+        (varying("zz", f4, SMOOTH), VaryingCause::KeyUnwritten),
+        (varying("c", f4, SMOOTH), VaryingCause::NumericClass),
+    ] {
         let fs = io_stage(Stage::Fragment, stage_io(vec![input], vec![]));
         assert_eq!(
             link(&[&vs, &fs], &render(), &p).unwrap_err(),
-            Error::Unsupported(Unsupported::not_representable(Feature::UnmatchedVarying))
+            unmatched(Needs::NotRepresentable, cause)
         );
     }
 }

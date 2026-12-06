@@ -200,6 +200,8 @@ surface! {
         enum PartialThreadgroupsCause N;
         enum IdentityCause N;
         enum FormatCause N;
+        enum StageIoCause N;
+        enum VaryingCause N;
         enum PrivateRenderField N;
         enum RuntimeInput N;
         enum DescriptorError N;
@@ -564,6 +566,7 @@ surface! {
         fn srgb_sibling;
         fn views_without_usage;
         fn views_with_usage;
+        fn swizzle_reads_unchanged;
         fn block_extent;
         enum Footprint N;
         fn footprint;
@@ -583,6 +586,7 @@ surface! {
         fn ycbcr_renders;
         fn ycbcr_pass_refused;
         fn extended_unorm_clear;
+        fn normalized_color;
         fn second_plane;
         fn second_plane_clear;
         fn second_plane_attachments;

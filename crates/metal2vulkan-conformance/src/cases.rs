@@ -182,6 +182,7 @@ pub mod scheduled_handlers;
 pub mod shader_stencil;
 pub mod shared_creator_formats;
 pub mod shared_events;
+pub mod shared_exponent_draws;
 pub mod shared_exponent_storage;
 pub mod signed_remainders;
 pub mod simdgroup_lockstep;
@@ -205,6 +206,7 @@ pub mod tessellation_crossings;
 pub mod tessellation_rendered;
 pub mod tessellation_sweeps;
 pub mod texel_swizzles;
+pub mod texel_views;
 pub mod texture_accesses;
 pub mod texture_buffer_fills;
 pub mod texture_buffer_tails;
@@ -221,6 +223,7 @@ pub mod topology_classes;
 pub mod two_plane_copies;
 pub mod two_plane_heap_blits;
 pub mod two_plane_samples;
+pub mod unmatched_varyings;
 pub mod vector_word_phases;
 pub mod vertex_attribute_strides;
 pub mod vertex_constant_step;
@@ -374,6 +377,9 @@ pub fn all() -> Vec<Box<dyn Case>> {
         cases.push(Box::new(case));
     }
     for case in wide_int_attributes::all() {
+        cases.push(Box::new(case));
+    }
+    for case in unmatched_varyings::all() {
         cases.push(Box::new(case));
     }
     for case in vertex_formats::all() {
@@ -632,6 +638,9 @@ pub fn all() -> Vec<Box<dyn Case>> {
     for case in shared_exponent_storage::all() {
         cases.push(Box::new(case));
     }
+    for case in shared_exponent_draws::all() {
+        cases.push(Box::new(case));
+    }
     cases.push(Box::new(srgb_storage_writes::SrgbStorageWrites));
     cases.push(Box::new(block_writes_only::BlockWritesOnlyWrites));
     cases.push(Box::new(sparse_status::SparseStatusPlain));
@@ -641,6 +650,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
     ));
     cases.extend(norm_storage_writes::NormStorageWrites::all());
     cases.extend(texel_swizzles::all());
+    cases.extend(texel_views::all());
     for case in swizzled_storage::all() {
         cases.push(Box::new(case));
     }
