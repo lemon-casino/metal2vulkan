@@ -60,6 +60,7 @@ mod reaper;
 mod record;
 mod render;
 mod render_encoder;
+mod render_pass;
 mod ring;
 mod sampler;
 mod shadow;
@@ -80,8 +81,8 @@ pub use block::Block;
 pub use buffer::{Buffer, MAX_BUFFER_LENGTH};
 pub use command::{CommandBuffer, CommandBufferError, CommandBufferStatus, DeviceLoss};
 pub use counters::{
-    Counters, Gauges, Metrics, OverCause, OverCopyKind, SiteAllocations, Timed, VariantMake,
-    VariantStart,
+    Counters, Gauges, IdleFrees, LenMakes, Metrics, OverCause, OverCopyKind, SiteAllocations,
+    Timed, VariantMake, VariantStart,
 };
 #[cfg(windows)]
 pub use d3d11::D3d11Plane;
@@ -92,8 +93,8 @@ pub use error::{
     ChromaPairsGap, ChromaPairsRule, DrawInputCause, DrawKind, Error, Gap, IndirectCommandsKind,
     KernelInputKind, Limit, PartialThreadgroupsCause, PartialThreadgroupsSite, Refusal,
     RefusalBasis, RenderPassKind, RenderPipelineKind, SamplePositionsKind, StageGap, StageInKind,
-    StorageElementCase, TextureBacking, TextureBytesCause, TextureViewKind, TwoPlaneGap,
-    WorkGroupLimit, YCbCrPlanesGap,
+    StorageElementCase, TextureBacking, TextureBytesCause, TextureFormatCause, TextureViewKind,
+    TwoPlaneGap, WorkGroupLimit, YCbCrPlanesGap,
 };
 pub use event::{Event, SharedEvent};
 pub use export::{Export, ExportHandle};
@@ -161,7 +162,8 @@ pub use metal2vulkan::pipeline::{
 pub use metal2vulkan::pipeline::{FunctionHandle, LinkedFunction};
 pub use pass::{
     ClearColor, LoadAction, MultisampleDepthResolveFilter, MultisampleStencilResolveFilter,
-    RenderPassColorAttachmentDescriptor, RenderPassDepthAttachmentDescriptor, RenderPassDescriptor,
+    PassNotes, PassNotesIter, RenderPassColorAttachmentDescriptor,
+    RenderPassDepthAttachmentDescriptor, RenderPassDescriptor,
     RenderPassStencilAttachmentDescriptor, StoreAction, VisibilityResultType,
     MAX_COLOR_ATTACHMENTS,
 };

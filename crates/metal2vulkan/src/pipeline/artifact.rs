@@ -77,7 +77,12 @@ fn stage_footprint(stage: &StageModule) -> u64 {
         + vector_bytes::<u32>(stage.spirv.len())
         + vector_bytes::<SpecConstant>(stage.specialization.constants.capacity())
         + vector_bytes::<PrecisionNote>(stage.precision_notes.capacity())
-        + vector_bytes::<u32>(stage.rounded_colors.capacity() + stage.own_pixel_textures.capacity())
+        + vector_bytes::<u32>(
+            stage.rounded_colors.capacity()
+                + stage.own_pixel_textures.capacity()
+                + stage.in_place_colors.capacity()
+                + stage.in_place_textures.capacity(),
+        )
 }
 
 /// A compiled compute pipeline.
@@ -145,6 +150,12 @@ pub struct StageModule {
     /// rectangle bounding its scissors, a pixel wider each way for its helper invocations, on a
     /// framebuffer below `2^24` pixels a side. Empty for every other stage.
     pub own_pixel_textures: Vec<u32>,
+    /// The colour attachments this fragment stage reads in place where the pushed word says so,
+    /// sorted (`StageInterface::in_place_colors`). Empty for every other stage.
+    pub in_place_colors: Vec<u32>,
+    /// The own-pixel texture slots this fragment stage reads in place where the slot's in-place
+    /// word says so, sorted (`StageInterface::in_place_textures`). Empty for every other stage.
+    pub in_place_textures: Vec<u32>,
     /// The private memory a thread of the stage keeps, in bytes
     /// (`StageInterface::private_bytes`): what `PrecisionNote::FunctionStorageAssumed`'s
     /// announcement names. 0 for a stage the link makes itself.
@@ -355,13 +366,16 @@ pub enum PrecisionNote {
     /// Metal answers the NaN). Not recorded by precise `fmod`, whose answer is the one right value on
     /// every device.
     DeviceTranscendentals,
-    /// Float reductions use the device's association order: a `float` or `double` simdgroup sum or
-    /// product, every float simdgroup prefix sum or product, and the multiply-adds of simdgroup
-    /// matrices. A `half` simdgroup sum or product does not record it: every route computes
-    /// Metal's tree with `half` rounding at each step, the order measured on an Apple M3 Max over
-    /// all 32 lanes and over masks of them. Metal's order for a `half` prefix sum is not measured:
-    /// it matches none of the `float` sum rounded once per lane, a lane-order chain of `half`
-    /// additions, or a Hillis-Steele scan of them.
+    /// A float reduction's association order can differ from Metal's. A `float` or `double`
+    /// simdgroup sum or product takes a pairwise tree of the lanes on every route, the order
+    /// measured for Metal's `half` one; Metal's order for `float` is not measured. Every float
+    /// simdgroup prefix sum or product adds block totals in five rounds on every route, and the
+    /// multiply-adds of simdgroup matrices take the device's order. A `half` simdgroup sum or
+    /// product does not record it: every route computes Metal's tree with `half` rounding at each
+    /// step, the order measured on an Apple M3 Max over all 32 lanes and over masks of them.
+    /// Metal's order for a `half` prefix sum is not measured: it matches none of the `float` sum
+    /// rounded once per lane, a lane-order chain of `half` additions, or a Hillis-Steele scan of
+    /// them.
     ReductionOrder,
     /// `float` denormals follow the device. Metal's answer at the denormal boundary is per
     /// operation (an Apple M3 Max, the public cases `float-products-flushed-before-rounding` and
@@ -443,7 +457,10 @@ pub enum PrecisionNote {
     DeviceArithmetic,
     /// Float operations LLVM requires to keep signed zeros, infinities, and NaNs run without
     /// `SignedZeroInfNanPreserve`, which the device does not support at their width. Without the
-    /// mode the device may answer such a zero with either sign.
+    /// mode the device may answer such a zero with either sign, and Vulkan lets it assume that no
+    /// operand or result is a NaN or an infinity: a NaN test and a NaN or infinite result are the
+    /// device's own there, among them the NaN vote of a float `simd_min` or `simd_max`
+    /// ([`PrecisionNote::NativeMinMax`]).
     DeviceSignedZeroInfNan,
     /// A ray intersection traversed by the device's ray query. The hit distance and the
     /// barycentrics are the device's arithmetic. The conventions no Metal reading has settled yet
@@ -576,9 +593,7 @@ pub enum PrecisionNote {
     /// Metal's own two levels' samples, blended by `mix` at the fraction on sixty-fourths, within
     /// `0.031` of its linear-mip sample of a `BGR10_XR` or `BGRA10_XR` 2D texture, within `0.033`
     /// of a 3D one's, and within `0.0157` of a padded form's 2D one (`R10Unorm_X6`,
-    /// `RG10Unorm_X12` and their `_sRGB` twins). A tap of an 8-bit sRGB texture held as its UNORM twin
-    /// is the device's decode of its code ([`PrecisionNote::SrgbTexelDecode`]). Through a runtime
-    /// sampler slot it is recorded wherever the word bound there may filter (a linear minification
+    /// `RG10Unorm_X12` and their `_sRGB` twins). Through a runtime sampler slot it is recorded wherever the word bound there may filter (a linear minification
     /// or magnification filter, anisotropy or a linear mip filter), the word not known at the
     /// compile.
     ///
@@ -672,11 +687,8 @@ pub enum PrecisionNote {
     CubeGradientFootprint,
     /// The module reads, gathers, or samples a texture with a `half` result, which is the device's
     /// `f32` texel rounded to nearest even (`narrow::round_texel`) on every device, where Metal
-    /// converts the texel to `half` by the bound format. A read, nearest sample, or gather of a
-    /// slot bound in an 8-bit sRGB format the device holds as its UNORM twin decodes the code
-    /// exactly instead, and a bicubic sample sums the codes' steps exactly, under the slot's
-    /// `SrgbTexture` variant, and records nothing. What a filtered sample converts is the filter's
-    /// value. Validation bounds it at the word by its recorded bound below: a `half` lane a texture
+    /// converts the texel to `half` by the bound format. What a filtered sample converts is the
+    /// filter's value. Validation bounds it at the word by its recorded bound below: a `half` lane a texture
     /// access feeds matches within one `half` ulp of Metal's, or as `±65504` against the infinity
     /// of its sign.
     ///
@@ -711,20 +723,15 @@ pub enum PrecisionNote {
     /// third of a code's `1/255`) of Metal's value, alpha within one `f32` ulp; other devices are
     /// not measured.
     ///
-    /// Where the device cannot sample the bound format, whose texture it holds as the format's
-    /// UNORM twin (`metal::texel_format::srgb_twin_on`: `R8Unorm_sRGB` and `RG8Unorm_sRGB` on
-    /// lavapipe, `RG8Unorm_sRGB` on ANV and NVIDIA among the committed profiles), the slot's
-    /// `SrgbTexture` variant decodes what the twin's view reads by the MSL transfer through the
-    /// device's division and `Pow` (`pack::srgb_decode_texel`): a read, a sample, a fetch, a gather
-    /// and a bicubic tap one texel's codes, a filtered sample (a linear filter, a linear mip
-    /// filter, anisotropy, or a runtime sampler) the device's filter of the codes, the decode of
-    /// the codes' blend where Metal blends the decoded texels. So does a read of an 8-bit sRGB
-    /// storage texture slot held through its UNORM alias (`StorageImageClass::SrgbEncode`, Vulkan
-    /// having no sRGB storage view); an argument buffer's texture is read through its class's
-    /// array with no conversion (`lower::texture::storage_class`). Both are recorded outright, on
-    /// every device: Metal's table rounds the transfer to a twelve-bit step, up to half a step
-    /// (`1 / 8190`) from it, where MoltenVK's `Pow` read within `1.83e-7` of the transfer through
-    /// the alias.
+    /// A device that cannot sample the bound format holds no sampled texture of it: the texture's
+    /// image is of the sRGB format itself. A read of an 8-bit sRGB storage texture slot, held
+    /// through its UNORM alias (`StorageImageClass::SrgbEncode`, Vulkan having no sRGB storage
+    /// view), decodes the codes the alias reads by the MSL transfer through the device's division
+    /// and `Pow` (`pack::srgb_decode_texel`); an argument buffer's texture is read through its
+    /// class's array with no conversion (`lower::texture::storage_class`). That decode is recorded
+    /// outright, on every device: Metal's table rounds the transfer to a twelve-bit step, up to
+    /// half a step (`1 / 8190`) from it, where MoltenVK's `Pow` read within `1.83e-7` of the
+    /// transfer through the alias.
     /// Validation derives no tolerance from it: the class is unbounded. A `float` read of a texture
     /// buffer held as words (`metal::format::texel_buffer_form`) decodes an 8-bit sRGB colour code
     /// the same way, by the MSL transfer through the device's division and `Pow`, and records the
@@ -786,7 +793,9 @@ pub enum PrecisionNote {
     /// `f32` nearest 1.5/255 as 1 and the one nearest 2.5/255 as 2, where Metal stores `0x80`, 2
     /// and 3), and Metal's code elsewhere: measured against an Apple M3 Max under macOS 27.0.1 over
     /// every code's exact value and every tie with two `f32` steps either side, in `BGRA8Unorm`
-    /// and `RGBA8Unorm`, a draw of an indirect command buffer's as a plain draw. A device may
+    /// and `RGBA8Unorm`, a draw of an indirect command buffer's as a plain draw. NVIDIA's
+    /// 620.70.06 on an RTX 3090 stores an `RGB8_444_2P` pass's 0.5 as 127 too, where Metal stores
+    /// 128. A device may
     /// round a small float channel otherwise. A NaN stores as its conversion makes it (Metal stores a normalized
     /// channel's as 0, a blended snorm channel's as -1.0's code). A 32-bit float attachment that so blends
     /// stores the device's blend arithmetic (NVIDIA's 615.71.09 one `f32` ulp from Metal's in some
@@ -874,6 +883,21 @@ pub enum PrecisionNote {
     /// of the color writes, to a color whose conversion is in question against Metal's fill
     /// packing, which rounds a normalized tie half up and takes the sRGB code whose decoded value
     /// is nearest.
+    ///
+    /// Also (the runtime records it): a render pass stores an `RGB8_444_2P` attachment, by a store
+    /// action other than `DontCare`, into its two planes. The pass holds the texture's values as
+    /// `half`s, as Metal's tile does (an M3 Max, macOS 27.0.1: a pass cleared to 0.5 that blends
+    /// `2^-13`, a quarter of a `half`'s unit there, 256 times stores what 0.5 stores), each the
+    /// device's rounding of the `float` written there (the clear colour, the function's output, a
+    /// blend's sum, a loaded texel; `metal::format::FormatEmulation::YCbCrRendered`), which
+    /// Vulkan leaves to the device, where Metal rounds to nearest even. The pass's end converts
+    /// each channel, clamped to `[0, 1]`, to its 8-bit code, either code nearest the `half`'s
+    /// product, where Metal re-encodes the texels into the planes by its own rule
+    /// (`metal::format::ycbcr_renders`), the `half`'s product rounded to nearest: of the 255
+    /// `float` ties of a channel it stores the higher code at 128, each but 0.5 off its tie once
+    /// rounded to `half`, and 0.5, the one tie among the `half`s, as 128. A device whose rounding
+    /// to `half` is not to nearest even, whose conversion to the code is not to nearest, or that
+    /// stores 127 at 0.5 (an RTX 3090, NVIDIA 620.70.06), may store a code one apart from Metal's.
     ///
     /// Validation derives no tolerance and no explanation from it: a difference stays a
     /// mismatch for review.
@@ -1069,11 +1093,15 @@ pub enum PrecisionNote {
     /// Apple's GPU draws a triangle that extends past the viewport as pieces whose shared edges
     /// cross pixels, and such a pixel's fragments can run once per piece, each reading that
     /// piece's coverage (on an M3 Max and an M4), where the device hands the pixel's fragment its
-    /// coverage by the whole primitive (lavapipe by its own pieces). Where Metal splits a pixel,
-    /// the function reads the whole coverage once instead of each piece's, and a centroid varying
-    /// at the centroid of the whole coverage instead of a piece's; no Vulkan mechanism follows
-    /// Apple's clipper. A function that runs per sample reads a centroid varying at its sample,
-    /// which no split moves.
+    /// coverage by the whole primitive, or by pieces of its own: lavapipe's clipper draws the
+    /// clipped polygon as a fan of triangles, so a pixel a seam of the fan crosses runs once per
+    /// piece, each reading its piece's share where Metal can read the whole coverage once (a
+    /// full-screen triangle into a target of one pixel at four samples reads 2 of the 4 bits in
+    /// each of two runs on lavapipe (Mesa 26.2.4), all 4 in one run on an M3 Max). Where Metal
+    /// splits a pixel, the function reads the whole coverage once instead of each piece's, and a
+    /// centroid varying at the centroid of the whole coverage instead of a piece's; no Vulkan
+    /// mechanism follows Apple's clipper. A function that runs per sample reads a centroid varying
+    /// at its sample, which no split moves.
     ///
     /// Validation derives no tolerance and no explanation from it: C3 names it as the answer gap
     /// of a case that meets it (`ClippedPrimitiveSplit`).
@@ -1189,11 +1217,10 @@ pub enum PrecisionNote {
     /// function's zeros' and NaNs' signs its `float` instruction's (Metal's `half` `sin`, `tan`
     /// and `asin` of `-0` are `+0`, its `half` `asin` NaN takes the operand's sign), and on every
     /// device a `half` `fmod`'s zero remainder its `float` remainder's, the dividend's sign
-    /// (`half` `fmod(-2, 0.5)` is `-0`, where Metal answers `+0`); `pow`, `powr` and `atan2`
+    /// (`half` `fmod(-2, 0.5)` is `-0`, where Metal answers `+0`); and `pow`, `powr` and `atan2`
     /// C99's special values around the device's instruction, decided by the device's
     /// comparisons, so `pow(x, 1)` is the device's `Pow` (Metal answers `x`) and an `f32`
-    /// denormal operand reads as the device reads it; and `round` C99's, from the device's
-    /// `Trunc`, on every device (`round(-0.3)` is `-0`, where Metal answers `+0`).
+    /// denormal operand reads as the device reads it.
     /// **Recorded bound:** Vulkan's precision table for the instruction, where Metal promises 4 to
     /// 6 ulp precise and its fast-math table fast (MSL Tables 8.1, 8.2): `Exp2` and `Exp` 3 + 2·|x|
     /// ulp; `Log2` and `Log` 3 ulp outside `[0.5, 2]` and `2^-21` absolute inside; `Pow` inherited
@@ -1469,7 +1496,18 @@ pub enum PrecisionNote {
     /// precise `median3`'s answer there on Metal and on the device, and MSL leaves a NaN operand
     /// under fast math undefined (section 8.1), so the fast form's NaN is one reading of an
     /// undefined answer (the M3 Max's under macOS 27.0.1: the eight lanes of `nan_minmax_fast`
-    /// whose first two operands are NaNs beside a `+0`). Validation derives no tolerance from it.
+    /// whose first two operands are NaNs beside a `+0`). Also recorded by every float
+    /// `simd_min`, `simd_max`, `quad_min` and `quad_max` on every device: a simdgroup one on the
+    /// subgroup tiers is the device's `OpGroupNonUniformFMin` or `OpGroupNonUniformFMax` over the
+    /// active lanes, each NaN lane's operand replaced by the reduction's identity (`+inf` for the
+    /// minimum, `-inf` for the maximum) where the call does not carry `nnan`, and a quad one, or a
+    /// simdgroup one on the emulated tier, a fold of the device's `NMin` or `NMax`. Its result is
+    /// an active lane's operand, Metal's but at the same three ties: a NaN's bits, `+0` beside
+    /// `-0`, and an `f32` denormal compared by its value. Where every active lane holds a NaN,
+    /// SPIR-V makes the subgroup reduction poison, so the lanes vote on their NaN operands and each
+    /// answers its own NaN (one whose call carries `nnan` takes no vote: MSL leaves the operand
+    /// undefined); the folds answer the device's pick of two NaNs; Metal's NaN there is not
+    /// measured. Validation derives no tolerance from it.
     NativeMinMax,
     /// Native device maths: Metal's `dot` on `float` and `half` is the device's `OpDot` (a `half`
     /// one summed in `float` and rounded once to `half`, or the device's 16-bit `OpDot` where the
@@ -1665,8 +1703,10 @@ pub enum PrecisionNote {
     /// Validation derives no tolerance and no explanation from it: a difference stays a
     /// mismatch for review.
     ExtrapolatedInterpolation,
-    /// A fragment function reads a color attachment (framebuffer fetch), on every device. It
-    /// reads the attachment as an input attachment, and the consumer records a barrier of the subpass's
+    /// A fragment function reads a colour attachment (framebuffer fetch) other than in place
+    /// through its tile image (`LoweringInputs::tile_image_attachments`, which orders it as
+    /// Metal does). It reads the attachment as an input attachment, and the consumer records a
+    /// barrier of the subpass's
     /// dependency on itself, by region, from the color writes of the draws before to the input
     /// attachment reads of a draw that fetches (and from those reads to the color writes of the
     /// draws after): a fetch reads what every earlier draw stored at its pixel, Metal's answer.
@@ -1740,8 +1780,10 @@ pub enum PrecisionNote {
     /// Static per stage: recorded for any such instruction in the entry, as the stage's
     /// `reconvergence` is.
     ///
-    /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
-    /// explains.
+    /// Validation derives no tolerance from it: a difference is noted, which the note explains. A
+    /// derivative, an implicit-LOD sample or an LOD query in nonuniform control flow is the
+    /// device's own answer, which Metal leaves undefined there; a threadgroup barrier's or a
+    /// uniform block's operation is not, and validation does not separate the two.
     DeviceReconvergence,
     /// The kernel holds two accesses of threadgroup or device memory, at least one a write, that
     /// different threads of one SIMD-group may make to the same bytes between two barriers, and
@@ -1756,8 +1798,8 @@ pub enum PrecisionNote {
     /// AIR's structure alone: recorded on every device for a kernel in which the translator finds
     /// such a pair.
     ///
-    /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
-    /// explains.
+    /// Validation derives no tolerance from it: a difference is noted, the device's own answer,
+    /// which the note explains.
     SimdgroupAccessOrder,
     /// The render pipeline draws into a single-sampled color attachment of a signed normalized
     /// format (`R8Snorm`, `RG8Snorm`, `RGBA8Snorm`, `R16Snorm`, `RG16Snorm`, `RGBA16Snorm`).
@@ -1770,8 +1812,8 @@ pub enum PrecisionNote {
     /// (the vertex stage where the pipeline has none) of every such pipeline, whatever its passes
     /// load.
     ///
-    /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
-    /// explains.
+    /// Validation derives no tolerance from it, and builds none, though one could bound the
+    /// difference: a difference is noted, which the note explains.
     SnormMinimumKept,
     /// A draw of triangles under a depth bias (`setDepthBias:slopeScale:clamp:` with a bias or a
     /// slope scale other than 0): the slope measure, and a fixed-point attachment's unit, are the
@@ -1783,8 +1825,8 @@ pub enum PrecisionNote {
     /// Clamping and Range Adjustment"). Static per operation: no pipeline stage records it;
     /// `metal2vulkan-runtime`'s render encoder carries it (`RenderCommandEncoder::DEPTH_BIAS_NOTE`).
     ///
-    /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
-    /// explains.
+    /// Validation derives no tolerance from it: a difference is noted, the device's own answer,
+    /// which the note explains.
     DeviceDepthBias,
     /// A depth test or depth write of a 32-bit float depth (a depth-stencil state that compares by
     /// other than `Always` or writes): a denormal depth is the device's. Every driver measured but
@@ -1795,8 +1837,8 @@ pub enum PrecisionNote {
     /// `metal2vulkan-runtime`'s depth-stencil state carries it
     /// (`DepthStencilState::precision_note`).
     ///
-    /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
-    /// explains.
+    /// Validation derives no tolerance from it: a difference is noted, the device's own answer,
+    /// which the note explains.
     DepthDenormals,
     /// `generateMipmapsForTexture:` of a filterable colour format: each level below the first is
     /// the device's linear filter of the one above, its blit (`vkCmdBlitImage` with
@@ -1809,8 +1851,8 @@ pub enum PrecisionNote {
     /// stage records it; `metal2vulkan-runtime`'s blit encoder carries it
     /// (`BlitCommandEncoder::GENERATE_MIPMAPS_NOTE`).
     ///
-    /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
-    /// explains.
+    /// Validation derives no tolerance from it, and builds none, though one could bound the
+    /// difference: a difference is noted, which the note explains.
     DeviceFilteredMipmaps,
     /// A multisample color resolve by Vulkan's `AVERAGE` mode, which leaves the rounding of the
     /// average, and the sRGB conversion, to the device: Metal rounds a normalized channel's average
@@ -1831,8 +1873,8 @@ pub enum PrecisionNote {
     /// for every color attachment it resolves (`RenderPassDescriptor::precision_notes`), on every
     /// device.
     ///
-    /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
-    /// explains.
+    /// Validation derives no tolerance from it, and builds none, though one could bound the
+    /// difference: a difference is noted, which the note explains.
     DeviceRoundedResolve,
     /// A texture, or a view, whose own pixel format is block-compressed (BC1 to BC7, and the ASTC,
     /// ETC2 and EAC formats where the device makes them): a read, sample or gather of its texels
@@ -1842,8 +1884,8 @@ pub enum PrecisionNote {
     /// on every device: no pipeline stage records it; `metal2vulkan-runtime`'s texture carries it
     /// (`Texture::precision_note`).
     ///
-    /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
-    /// explains.
+    /// Validation derives no tolerance from it, and builds none, though one could bound the
+    /// difference: a difference is noted, which the note explains.
     CompressedTexelDecode,
     /// The render pipeline draws into a single-sampled `RGB9E5Float` color attachment. Metal's
     /// pass, once it draws, writes each 32 by 32 tile a draw reaches back through the texels'
@@ -1854,8 +1896,8 @@ pub enum PrecisionNote {
     /// recorded on the fragment stage (the vertex stage where the pipeline has none) of every such
     /// pipeline, whatever its passes load.
     ///
-    /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
-    /// explains.
+    /// Validation derives no tolerance from it, and builds none, though one could bound the
+    /// difference: a difference is noted, which the note explains.
     SharedExponentKept,
     /// A sampler, a sampler state or a constexpr sampler, that reads its border (`ClampToZero` or
     /// `ClampToBorderColor` on an axis, both of which read the sampler's colour) with an
@@ -1872,8 +1914,8 @@ pub enum PrecisionNote {
     /// through such a constexpr sampler carries it among its notes by the sampler's constants
     /// (`precision_notes`).
     ///
-    /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
-    /// explains.
+    /// Validation derives no tolerance and no explanation from it: a difference stays a mismatch
+    /// for review.
     SwizzledOpaqueBlackBorder,
     /// A draw of lines (a line or a line strip, or a triangle's edges under the `Lines` fill mode)
     /// covers the pixels the device's line rule gives, on every device. Metal covers the pixels
@@ -1891,16 +1933,20 @@ pub enum PrecisionNote {
     /// along, may differ from Metal's. Static, of the draw: no translated stage records it; on
     /// `metal2vulkan-runtime` a draw of lines carries it (`RenderCommandEncoder::LINE_NOTE`).
     ///
-    /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
-    /// explains.
+    /// Validation derives no tolerance from it: a difference is noted, the device's own answer,
+    /// which the note explains.
     DeviceLineRasterization,
     /// A fragment function that writes memory (`StageInterface::writes_memory`) in a render
     /// pipeline of more than one sample runs as many times per pixel as the device runs it, each
     /// run reading the pixel's whole coverage as `[[sample_mask]]` (a function that loops over its
     /// covered samples, `CoverageLoop::Looped`, runs its loop in each). Documented Metal names no
     /// run count for it: MSL's section 5.5 names only sample-qualified inputs, `[[sample_id]]` and
-    /// `[[color(m)]]` as making a function run per sample. Apple's GPUs were measured to run such a
-    /// function once per covered sample (an M3 Max and an M4). Vulkan runs a fragment shader
+    /// `[[color(m)]]` as making a function run per sample. An Apple M3 Max was measured to run such
+    /// a function once per covered sample: `a2c_report` at four samples (the conformance case
+    /// `a2c-off-4-alpha-50`), which writes memory and reads `[[sample_mask]]` with none of section
+    /// 5.5's attributes, and `multisample_counter` at two and four samples, which also declares a
+    /// sample-qualified varying it never reads; no measured function writes memory without reading
+    /// `[[sample_mask]]` or declaring such a varying. Vulkan runs a fragment shader
     /// without sample shading at least once per pixel, and more where the device chooses ("Multiple
     /// fragment shader invocations may be executed for the same fragment for any number of
     /// implementation-dependent reasons", vkspec 35.5). So its writes repeat as often as the
@@ -1909,8 +1955,8 @@ pub enum PrecisionNote {
     /// only memory. Static, decided by the pipeline's sample count and the function's writes: the
     /// pipeline's compile records it on its fragment stage.
     ///
-    /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
-    /// explains.
+    /// Validation derives no tolerance from it: a difference is noted, the device's own answer,
+    /// which the note explains.
     DeviceFragmentRuns,
     /// A `Boolean` or `Counting` visibility result (`setVisibilityResultMode:offset:`): the count
     /// of samples that passed is the device's precise occlusion query's
@@ -1928,8 +1974,8 @@ pub enum PrecisionNote {
     /// `metal2vulkan-runtime`'s render encoder carries it
     /// (`RenderCommandEncoder::VISIBILITY_NOTE`).
     ///
-    /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
-    /// explains.
+    /// Validation derives no tolerance and no explanation from it: a difference stays a mismatch
+    /// for review.
     DeviceOcclusionCount,
     /// A vertex function runs a simdgroup or quad operation (a reduction, scan, vote, ballot,
     /// shuffle, broadcast or AGX multiply-add), on every device. Metal's shading language defines
@@ -1963,8 +2009,8 @@ pub enum PrecisionNote {
     /// never by the bytes: no pipeline stage records it; `metal2vulkan-runtime`'s texture carries
     /// it (`Texture::FLOAT_DEPTH_UPLOAD_NOTE`).
     ///
-    /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
-    /// explains.
+    /// Validation derives no tolerance and no explanation from it: a difference stays a mismatch
+    /// for review.
     RestrictedDepthUpload,
     /// A fragment function writes `[[stencil]]` on a device without
     /// `VK_EXT_shader_stencil_export` (`RuntimeFact::StencilBitDraws`): each draw of its pipeline
@@ -1984,8 +2030,8 @@ pub enum PrecisionNote {
     /// Static per function: recorded on the fragment stage of every such function on every device
     /// without the extension.
     ///
-    /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
-    /// explains.
+    /// Validation derives no tolerance and no explanation from it: a difference stays a mismatch
+    /// for review.
     StencilOutputOverlap,
     /// Half denormals may flush to zero where Metal preserves them: the module computes `half`
     /// under the 16-bit float controls (`RoundingModeRTE` and `SignedZeroInfNanPreserve` for 16
@@ -2007,8 +2053,8 @@ pub enum PrecisionNote {
     /// on an Adreno GPU before the 8xx series reports the same controls (Mesa 26.3.1's
     /// `tu_device.cc`): not measured on a tile-based phone GPU; no such device in the lab.
     ///
-    /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
-    /// explains.
+    /// Validation derives no tolerance from it: a difference is noted, the device's own answer,
+    /// which the note explains.
     DeviceHalfDenormals,
     /// A copy of bytes into the 16-bit depth (`Depth16Unorm`) of a multisample texture, by a
     /// blit's copy from a buffer, on every device. No copy command writes a multisample image, so
@@ -2021,8 +2067,8 @@ pub enum PrecisionNote {
     /// decided by the format and never by the bytes: no pipeline stage records it;
     /// `metal2vulkan-runtime`'s texture carries it (`Texture::SAMPLE_DEPTH_COPY_NOTE`).
     ///
-    /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
-    /// explains.
+    /// Validation derives no tolerance from it, and builds none, though one could bound the
+    /// difference: a difference is noted, which the note explains.
     RoundedSampleDepthCopy,
     /// A fragment function writes a `BGR10_XR`, `BGRA10_XR` or `RGB10A8_2P_XR10` color attachment
     /// the pipeline blends by more than storing its source as it is
@@ -2085,8 +2131,8 @@ pub enum PrecisionNote {
     /// `1.022 / 2048`, of Metal's (the runtime's byte-plane values test). `YCBCR10_420_2P`'s sample
     /// is not recorded.
     ///
-    /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
-    /// explains.
+    /// Validation derives no tolerance from it, and builds none, though one could bound the
+    /// difference: a difference is noted, which the note explains.
     PlaneSampleConversion,
     /// A fragment function reads a `BGR10_XR`, `BGRA10_XR` or `RGB10A8_2P_XR10` color attachment
     /// (`[[color(n)]]`, `lower::fragment::color`): the read decodes the code the attachment's
@@ -2106,6 +2152,21 @@ pub enum PrecisionNote {
     /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
     /// explains.
     ExtendedRangeFetch,
+    /// A fragment function reads a colour attachment in place through its tile image
+    /// (`VK_EXT_shader_tile_image`, `LoweringInputs::tile_image_attachments`), on every device it
+    /// is lowered for: Vulkan makes the value an `OpColorAttachmentReadEXT` reads in a helper
+    /// invocation poison where the device's `shaderTileImageReadFromHelperInvocation` is false
+    /// (the Vulkan specification's "Fragment Shader Tile Image Reads"). Metal's helper threads run
+    /// the fragment function's code to compute derivatives, and a derivative outside non-uniform
+    /// control flow is defined (the Metal Shading Language specification, sections 6.11.1 and
+    /// 6.11.1.1): a derivative of a value computed from the read, and an implicit-level sample at
+    /// a coordinate computed from it, may differ from Metal's at a primitive's edge, where a quad
+    /// holds a helper. The read through the attachment's texture or its input attachment, the
+    /// other forms, is defined in a helper and records nothing of it.
+    ///
+    /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
+    /// explains.
+    UndefinedFetchInHelpers,
 }
 
 impl PrecisionNote {
@@ -2247,6 +2308,9 @@ impl PrecisionNote {
             }
             PrecisionNote::PlaneSampleConversion => "metal2vulkan-degrade-plane-sample-conversion",
             PrecisionNote::ExtendedRangeFetch => "metal2vulkan-degrade-extended-range-fetch",
+            PrecisionNote::UndefinedFetchInHelpers => {
+                "metal2vulkan-degrade-undefined-fetch-in-helpers"
+            }
         }
     }
 }

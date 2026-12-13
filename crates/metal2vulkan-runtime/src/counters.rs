@@ -20,6 +20,10 @@ const FREE_AGES_MS: [u64; 5] = [250, 275, 350, 500, 1000];
 /// The upper bounds, in milliseconds, of [`Metrics::idle_reuses_by_age`]'s buckets but the last.
 const REUSE_AGES_MS: [u64; 6] = [50, 100, 250, 500, 1000, 2000];
 
+/// The upper bounds, in MiB, of [`Metrics::private_makes_by_len`]'s buckets past the first, the
+/// unit's, but the last.
+const MAKE_LENS_MIB: [u64; 4] = [32, 64, 128, 256];
+
 /// The bucket of `nanos` under `bounds`, upper bounds in milliseconds: the first bound past it,
 /// else the last bucket.
 fn bucket(bounds: &[u64], nanos: u64) -> usize {
@@ -244,6 +248,8 @@ pub(crate) enum Metric {
     SegmentEndBarriers,
     /// [`Metrics::upload_barriers`].
     UploadBarriers,
+    /// [`Metrics::submit_barriers`].
+    SubmitBarriers,
     /// [`Metrics::other_barriers`].
     OtherBarriers,
     /// [`Metrics::pipelines_created`].
@@ -324,6 +330,8 @@ pub(crate) enum Metric {
     SamplerElementWrites,
     /// [`Metrics::stamps_not_available`].
     StampsNotAvailable,
+    /// [`Metrics::completion_pairings`].
+    CompletionPairings,
     /// [`Metrics::waits_behind_counter`].
     WaitsBehindCounter,
     /// [`Metrics::external_acquires`].
@@ -352,8 +360,16 @@ pub(crate) enum Metric {
     ExportedBlocksAddressed,
     /// [`Metrics::texture_clear_barriers`].
     TextureClearBarriers,
+    /// [`Metrics::managed_over_releases`].
+    ManagedOverReleases,
+    /// [`Metrics::managed_over_release_copies`].
+    ManagedOverReleaseCopies,
     /// [`Metrics::attachment_loop_reads`].
     AttachmentLoopReads,
+    /// [`Metrics::attachment_in_place_reads`].
+    AttachmentInPlaceReads,
+    /// [`Metrics::in_pass_barriers`].
+    InPassBarriers,
     /// [`Metrics::unslotted_attachment_reads`].
     UnslottedAttachmentReads,
     /// [`Metrics::sparse_binds`].
@@ -388,10 +404,38 @@ pub(crate) enum Metric {
     MeshObjectGridsWhole,
     /// [`Metrics::mesh_object_grids_in_pieces`].
     MeshObjectGridsInPieces,
+    /// [`Metrics::indirect_executions`].
+    IndirectExecutions,
+    /// [`Metrics::indirect_execution_commands`].
+    IndirectExecutionCommands,
+    /// [`Metrics::submit_retries`].
+    SubmitRetries,
+    /// [`Metrics::command_buffers_out_of_memory`].
+    CommandBuffersOutOfMemory,
+    /// [`Metrics::allocation_retries`].
+    AllocationRetries,
+    /// [`Metrics::allocation_retries_made`].
+    AllocationRetriesMade,
+    /// [`Metrics::record_retries`].
+    RecordRetries,
+    /// [`Metrics::renderings_before_first_draw`].
+    RenderingsBeforeFirstDraw,
+    /// [`Metrics::repeated_state_sets`].
+    RepeatedStateSets,
+    /// [`Metrics::over_copies_before_clears`].
+    OverCopiesBeforeClears,
+    /// [`Metrics::over_copy_bytes_before_clears`].
+    OverCopyBytesBeforeClears,
+    /// [`Metrics::renderings_not_begun`].
+    RenderingsNotBegun,
+    /// [`Metrics::ycbcr_load_draws`].
+    YCbCrLoadDraws,
+    /// [`Metrics::ycbcr_store_draws`].
+    YCbCrStoreDraws,
 }
 
 /// The number of [`Metric`]s.
-const METRICS: usize = Metric::MeshObjectGridsInPieces as usize + 1;
+const METRICS: usize = Metric::YCbCrStoreDraws as usize + 1;
 
 /// Every [`Metric`], in its order: each at its own index.
 const METRIC_ORDER: [Metric; METRICS] = [
@@ -411,6 +455,7 @@ const METRIC_ORDER: [Metric; METRICS] = [
     Metric::DispatchOtherBarriers,
     Metric::SegmentEndBarriers,
     Metric::UploadBarriers,
+    Metric::SubmitBarriers,
     Metric::OtherBarriers,
     Metric::PipelinesCreated,
     Metric::BlocksMade,
@@ -451,6 +496,7 @@ const METRIC_ORDER: [Metric; METRICS] = [
     Metric::UntimedCommandBuffers,
     Metric::SamplerElementWrites,
     Metric::StampsNotAvailable,
+    Metric::CompletionPairings,
     Metric::WaitsBehindCounter,
     Metric::ExternalAcquires,
     Metric::ExternalReleases,
@@ -465,7 +511,11 @@ const METRIC_ORDER: [Metric; METRICS] = [
     Metric::TwoPlaneLaunches,
     Metric::ExportedBlocksAddressed,
     Metric::TextureClearBarriers,
+    Metric::ManagedOverReleases,
+    Metric::ManagedOverReleaseCopies,
     Metric::AttachmentLoopReads,
+    Metric::AttachmentInPlaceReads,
+    Metric::InPassBarriers,
     Metric::UnslottedAttachmentReads,
     Metric::SparseBinds,
     Metric::Resolves,
@@ -483,6 +533,20 @@ const METRIC_ORDER: [Metric; METRICS] = [
     Metric::MeshDrawsLaunched,
     Metric::MeshObjectGridsWhole,
     Metric::MeshObjectGridsInPieces,
+    Metric::IndirectExecutions,
+    Metric::IndirectExecutionCommands,
+    Metric::SubmitRetries,
+    Metric::CommandBuffersOutOfMemory,
+    Metric::AllocationRetries,
+    Metric::AllocationRetriesMade,
+    Metric::RecordRetries,
+    Metric::RenderingsBeforeFirstDraw,
+    Metric::RepeatedStateSets,
+    Metric::OverCopiesBeforeClears,
+    Metric::OverCopyBytesBeforeClears,
+    Metric::RenderingsNotBegun,
+    Metric::YCbCrLoadDraws,
+    Metric::YCbCrStoreDraws,
 ];
 
 // Each metric of the order is at its own index.
@@ -521,8 +585,9 @@ impl Tally {
         self.count_by(metric, 1);
     }
 
-    pub(crate) fn count_by(&mut self, metric: Metric, count: u64) {
-        self.counts[metric as usize] += count;
+    /// Counts `n` more of `metric`.
+    pub(crate) fn count_by(&mut self, metric: Metric, n: u64) {
+        self.counts[metric as usize] += n;
         self.counted |= 1 << metric as usize;
     }
 }
@@ -566,6 +631,10 @@ pub(crate) enum Gauge {
     AttachmentViews,
     /// [`Gauges::blocks`].
     Blocks,
+    /// [`Gauges::allocations_in_use`].
+    AllocationsInUse,
+    /// [`Gauges::ring_blocks`].
+    RingBlocks,
     /// [`Gauges::command_buffers`].
     CommandBuffers,
     /// [`Gauges::events`].
@@ -576,6 +645,8 @@ pub(crate) enum Gauge {
     SpilledBytes,
     /// [`Gauges::managed_spilled_bytes`].
     ManagedSpilledBytes,
+    /// [`Gauges::host_bytes`].
+    HostBytes,
     /// [`Gauges::shared_allocation_bytes`].
     SharedAllocationBytes,
     /// [`Gauges::private_allocation_bytes`].
@@ -600,10 +671,18 @@ pub(crate) enum Gauge {
     ResolveImages,
     /// [`Gauges::resolve_image_bytes`].
     ResolveImageBytes,
+    /// [`Gauges::render_passes`].
+    RenderPasses,
+    /// [`Gauges::framebuffers`].
+    Framebuffers,
     /// [`Gauges::plane_stand_ins`].
     PlaneStandIns,
     /// [`Gauges::plane_stand_in_bytes`].
     PlaneStandInBytes,
+    /// [`Gauges::ycbcr_float_images`].
+    YCbCrFloatImages,
+    /// [`Gauges::ycbcr_float_image_bytes`].
+    YCbCrFloatImageBytes,
     /// [`Gauges::textures_copied_over`].
     TexturesCopiedOver,
     /// [`Gauges::timestamp_pools`].
@@ -612,6 +691,8 @@ pub(crate) enum Gauge {
     OcclusionPools,
     /// [`Gauges::buffer_set_pools`].
     BufferSetPools,
+    /// [`Gauges::input_set_pools`].
+    InputSetPools,
     /// [`Gauges::second_plane_sets`].
     SecondPlaneSets,
     /// [`Gauges::imports`].
@@ -660,6 +741,16 @@ pub(crate) enum Gauge {
     SurfaceImportBytes,
     /// [`Gauges::releases_waiting`].
     ReleasesWaiting,
+    /// [`Gauges::managed_overs_released`].
+    ManagedOversReleased,
+    /// [`Gauges::unfreed_bytes`].
+    UnfreedBytes,
+    /// [`Gauges::frees_in_flight`].
+    FreesInFlight,
+    /// [`Gauges::unsubmitted_command_buffers`].
+    UnsubmittedCommandBuffers,
+    /// [`Gauges::releases_behind_unsubmitted`].
+    ReleasesBehindUnsubmitted,
     /// [`Gauges::indirect_command_buffers`].
     IndirectCommandBuffers,
     /// [`Gauges::preprocess_used_bytes`].
@@ -839,6 +930,7 @@ struct Atomics {
     handler_tail_steps_nanos: [AtomicU64; HANDLER_STEPS],
     calibrations: AtomicU64,
     calibration_nanos: AtomicU64,
+    completion_pairings: AtomicU64,
     event_holds: [AtomicU64; STAGE_BUCKETS],
     held_starts: AtomicU64,
     held_start_gap_nanos: AtomicU64,
@@ -858,6 +950,7 @@ struct Atomics {
     dispatch_other_barriers: AtomicU64,
     segment_end_barriers: AtomicU64,
     upload_barriers: AtomicU64,
+    submit_barriers: AtomicU64,
     other_barriers: AtomicU64,
     bytes_copied: AtomicU64,
     bytes_zeroed: AtomicU64,
@@ -867,6 +960,8 @@ struct Atomics {
     texture_clears: AtomicU64,
     texture_clear_bytes: AtomicU64,
     texture_clear_barriers: AtomicU64,
+    managed_over_releases: AtomicU64,
+    managed_over_release_copies: AtomicU64,
     cache_bytes_written: AtomicU64,
     pipelines_created: AtomicU64,
     first_use_waits: AtomicU64,
@@ -946,6 +1041,7 @@ struct Atomics {
     synchronizations: AtomicU64,
     commit_lock_wait_nanos: AtomicU64,
     commit_lock_wait_max_nanos: AtomicU64,
+    longest_unsubmitted_nanos: AtomicU64,
     over_copies: AtomicU64,
     over_copy_bytes: AtomicU64,
     over_copies_imported: AtomicU64,
@@ -973,6 +1069,8 @@ struct Atomics {
     plane_copies_out: AtomicU64,
     plane_copy_out_bytes: AtomicU64,
     attachment_loop_reads: AtomicU64,
+    attachment_in_place_reads: AtomicU64,
+    in_pass_barriers: AtomicU64,
     unslotted_attachment_reads: AtomicU64,
     allocations_freed: AtomicU64,
     submissions_during_frees: AtomicU64,
@@ -980,7 +1078,9 @@ struct Atomics {
     shared_remade_after_frees: AtomicU64,
     private_remade_after_frees: AtomicU64,
     idle_frees_by_age: [AtomicU64; FREE_AGES_MS.len() + 1],
+    idle_frees_by_cause: [AtomicU64; 4],
     idle_reuses_by_age: [AtomicU64; REUSE_AGES_MS.len() + 1],
+    private_makes_by_len: [[AtomicU64; 2]; MAKE_LENS_MIB.len() + 2],
     managed_bytes_captured: AtomicU64,
     held_releases: AtomicU64,
     held_release_bytes: AtomicU64,
@@ -1031,6 +1131,20 @@ struct Atomics {
     mesh_draws_launched: AtomicU64,
     mesh_object_grids_whole: AtomicU64,
     mesh_object_grids_in_pieces: AtomicU64,
+    indirect_executions: AtomicU64,
+    indirect_execution_commands: AtomicU64,
+    submit_retries: AtomicU64,
+    command_buffers_out_of_memory: AtomicU64,
+    allocation_retries: AtomicU64,
+    allocation_retries_made: AtomicU64,
+    record_retries: AtomicU64,
+    renderings_before_first_draw: AtomicU64,
+    repeated_state_sets: AtomicU64,
+    over_copies_before_clears: AtomicU64,
+    over_copy_bytes_before_clears: AtomicU64,
+    renderings_not_begun: AtomicU64,
+    ycbcr_load_draws: AtomicU64,
+    ycbcr_store_draws: AtomicU64,
     /// Each [`Part`]'s calls, at its index: their count, bytes, total and longest nanoseconds,
     /// and those over each of [`OVER_NANOS`].
     parts: [[AtomicU64; 7]; PARTS],
@@ -1055,10 +1169,13 @@ struct Atomics {
     command_buffers: AtomicU64,
     descriptor_slots: AtomicU64,
     blocks: AtomicU64,
+    allocations_in_use: AtomicU64,
+    ring_blocks: AtomicU64,
     events: AtomicU64,
     device_samplers: AtomicU64,
     spilled_bytes: AtomicU64,
     managed_spilled_bytes: AtomicU64,
+    host_bytes: AtomicU64,
     shared_allocation_bytes: AtomicU64,
     private_allocation_bytes: AtomicU64,
     shared_idle_bytes: AtomicU64,
@@ -1085,12 +1202,17 @@ struct Atomics {
     shadow_bytes: AtomicU64,
     resolve_images: AtomicU64,
     resolve_image_bytes: AtomicU64,
+    render_passes: AtomicU64,
+    framebuffers: AtomicU64,
     plane_stand_ins: AtomicU64,
     plane_stand_in_bytes: AtomicU64,
+    ycbcr_float_images: AtomicU64,
+    ycbcr_float_image_bytes: AtomicU64,
     textures_copied_over: AtomicU64,
     timestamp_pools: AtomicU64,
     occlusion_pools: AtomicU64,
     buffer_set_pools: AtomicU64,
+    input_set_pools: AtomicU64,
     second_plane_sets: AtomicU64,
     imports: AtomicU64,
     exports: AtomicU64,
@@ -1115,6 +1237,11 @@ struct Atomics {
     export_bytes: AtomicU64,
     surface_import_bytes: AtomicU64,
     releases_waiting: AtomicU64,
+    managed_overs_released: AtomicU64,
+    unfreed_bytes: AtomicU64,
+    frees_in_flight: AtomicU64,
+    unsubmitted_command_buffers: AtomicU64,
+    releases_behind_unsubmitted: AtomicU64,
     indirect_command_buffers: AtomicU64,
     preprocess_used_bytes: AtomicU64,
     preprocess_idle_bytes: AtomicU64,
@@ -1164,6 +1291,11 @@ impl Counters {
         self.metric(metric).fetch_add(1, Relaxed);
     }
 
+    /// Counts `n` more of `metric`.
+    pub(crate) fn count_by(&self, metric: Metric, n: u64) {
+        self.metric(metric).fetch_add(n, Relaxed);
+    }
+
     /// Adds what `tally` counted, and leaves it at zero: one atomic add for each metric it
     /// counted, and none where it counted nothing.
     pub(crate) fn add(&self, tally: &mut Tally) {
@@ -1196,6 +1328,7 @@ impl Counters {
             Metric::DispatchOtherBarriers => &a.dispatch_other_barriers,
             Metric::SegmentEndBarriers => &a.segment_end_barriers,
             Metric::UploadBarriers => &a.upload_barriers,
+            Metric::SubmitBarriers => &a.submit_barriers,
             Metric::OtherBarriers => &a.other_barriers,
             Metric::PipelinesCreated => &a.pipelines_created,
             Metric::BlocksMade => &a.blocks_made,
@@ -1236,6 +1369,7 @@ impl Counters {
             Metric::UntimedCommandBuffers => &a.untimed_command_buffers,
             Metric::SamplerElementWrites => &a.sampler_element_writes,
             Metric::StampsNotAvailable => &a.stamps_not_available,
+            Metric::CompletionPairings => &a.completion_pairings,
             Metric::WaitsBehindCounter => &a.waits_behind_counter,
             Metric::ExternalAcquires => &a.external_acquires,
             Metric::ExternalReleases => &a.external_releases,
@@ -1250,7 +1384,11 @@ impl Counters {
             Metric::TwoPlaneLaunches => &a.two_plane_launches,
             Metric::ExportedBlocksAddressed => &a.exported_blocks_addressed,
             Metric::TextureClearBarriers => &a.texture_clear_barriers,
+            Metric::ManagedOverReleases => &a.managed_over_releases,
+            Metric::ManagedOverReleaseCopies => &a.managed_over_release_copies,
             Metric::AttachmentLoopReads => &a.attachment_loop_reads,
+            Metric::AttachmentInPlaceReads => &a.attachment_in_place_reads,
+            Metric::InPassBarriers => &a.in_pass_barriers,
             Metric::UnslottedAttachmentReads => &a.unslotted_attachment_reads,
             Metric::SparseBinds => &a.sparse_binds,
             Metric::Resolves => &a.resolves,
@@ -1268,6 +1406,20 @@ impl Counters {
             Metric::MeshDrawsLaunched => &a.mesh_draws_launched,
             Metric::MeshObjectGridsWhole => &a.mesh_object_grids_whole,
             Metric::MeshObjectGridsInPieces => &a.mesh_object_grids_in_pieces,
+            Metric::IndirectExecutions => &a.indirect_executions,
+            Metric::IndirectExecutionCommands => &a.indirect_execution_commands,
+            Metric::SubmitRetries => &a.submit_retries,
+            Metric::CommandBuffersOutOfMemory => &a.command_buffers_out_of_memory,
+            Metric::AllocationRetries => &a.allocation_retries,
+            Metric::AllocationRetriesMade => &a.allocation_retries_made,
+            Metric::RecordRetries => &a.record_retries,
+            Metric::RenderingsBeforeFirstDraw => &a.renderings_before_first_draw,
+            Metric::RepeatedStateSets => &a.repeated_state_sets,
+            Metric::OverCopiesBeforeClears => &a.over_copies_before_clears,
+            Metric::OverCopyBytesBeforeClears => &a.over_copy_bytes_before_clears,
+            Metric::RenderingsNotBegun => &a.renderings_not_begun,
+            Metric::YCbCrLoadDraws => &a.ycbcr_load_draws,
+            Metric::YCbCrStoreDraws => &a.ycbcr_store_draws,
         }
     }
 
@@ -1380,6 +1532,12 @@ impl Counters {
         let a = &self.atomics;
         a.commit_lock_wait_nanos.fetch_add(nanos, Relaxed);
         a.commit_lock_wait_max_nanos.fetch_max(nanos, Relaxed);
+    }
+
+    /// A command buffer committed `nanos` nanoseconds ago and not yet scheduled, or scheduled
+    /// that long after its commit ([`Metrics::longest_unsubmitted_nanos`]).
+    pub(crate) fn unsubmitted_for(&self, nanos: u64) {
+        (self.atomics.longest_unsubmitted_nanos).fetch_max(nanos, Relaxed);
     }
 
     /// A look of the reaper's at the pipeline cache skipped
@@ -1561,10 +1719,36 @@ impl Counters {
         self.atomics.block_bytes_made.fetch_add(bytes, Relaxed);
     }
 
-    /// An idle allocation whose free began after `nanos` nanoseconds idle
-    /// ([`Metrics::idle_frees_by_age`]).
-    pub(crate) fn freed_idle(&self, nanos: u64) {
-        self.atomics.idle_frees_by_age[bucket(&FREE_AGES_MS, nanos)].fetch_add(1, Relaxed);
+    /// An idle allocation whose free began after `nanos` nanoseconds idle, freed for `cause`
+    /// ([`Metrics::idle_frees_by_age`], [`Metrics::idle_frees_by_cause`]).
+    pub(crate) fn freed_idle(&self, nanos: u64, cause: crate::memory::Cause) {
+        use crate::memory::Cause;
+        let a = &self.atomics;
+        a.idle_frees_by_age[bucket(&FREE_AGES_MS, nanos)].fetch_add(1, Relaxed);
+        let at = match cause {
+            Cause::PassedOver => 0,
+            Cause::Quiet => 1,
+            Cause::Short => 2,
+            Cause::Spilled => 3,
+        };
+        a.idle_frees_by_cause[at].fetch_add(1, Relaxed);
+    }
+
+    /// An allocation of the pool's Private class of `len` bytes made
+    /// ([`Metrics::private_makes_by_len`]): the unit's ([`crate::memory::ALLOCATION_LEN`]) or
+    /// shorter in the first bucket, a long one in the bucket of its length.
+    pub(crate) fn made_private(&self, len: u64) {
+        let at = match len <= crate::memory::ALLOCATION_LEN {
+            true => 0,
+            false => {
+                1 + (MAKE_LENS_MIB.iter())
+                    .position(|&mib| len <= mib << 20)
+                    .unwrap_or(MAKE_LENS_MIB.len())
+            }
+        };
+        let [count, bytes] = &self.atomics.private_makes_by_len[at];
+        count.fetch_add(1, Relaxed);
+        bytes.fetch_add(len, Relaxed);
     }
 
     /// An idle allocation taken again after `nanos` nanoseconds idle
@@ -1994,6 +2178,12 @@ impl Counters {
         self.atomics.calibrations.load(Relaxed)
     }
 
+    /// The pairings taken at completions ([`Metrics::completion_pairings`]).
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn completion_pairings(&self) -> u64 {
+        self.atomics.completion_pairings.load(Relaxed)
+    }
+
     /// One more barrier that ended a blit of an image, holding `globals` global memory barriers.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn closed(&self, globals: u32) {
@@ -2046,6 +2236,17 @@ impl Counters {
             .is_ok()
     }
 
+    /// `amount` more of `gauge`'s kind where the gauge stays at most `max`, in one atomic step,
+    /// so two callers never both pass `max`; `Err` with the gauge as it stood, and no change,
+    /// where it would not.
+    pub(crate) fn rise_by_within(&self, gauge: Gauge, amount: u64, max: u64) -> Result<(), u64> {
+        (self.gauge(gauge))
+            .try_update(Relaxed, Relaxed, |live| {
+                (live.checked_add(amount)).filter(|&after| after <= max)
+            })
+            .map(|_| ())
+    }
+
     /// The live resources of `gauge`'s kind.
     pub(crate) fn live(&self, gauge: Gauge) -> u64 {
         self.gauge(gauge).load(Relaxed)
@@ -2092,11 +2293,14 @@ impl Counters {
             Gauge::RenderContents => &a.render_contents,
             Gauge::AttachmentViews => &a.attachment_views,
             Gauge::Blocks => &a.blocks,
+            Gauge::AllocationsInUse => &a.allocations_in_use,
+            Gauge::RingBlocks => &a.ring_blocks,
             Gauge::CommandBuffers => &a.command_buffers,
             Gauge::Events => &a.events,
             Gauge::DeviceSamplers => &a.device_samplers,
             Gauge::SpilledBytes => &a.spilled_bytes,
             Gauge::ManagedSpilledBytes => &a.managed_spilled_bytes,
+            Gauge::HostBytes => &a.host_bytes,
             Gauge::SharedAllocationBytes => &a.shared_allocation_bytes,
             Gauge::PrivateAllocationBytes => &a.private_allocation_bytes,
             Gauge::SharedIdleBytes => &a.shared_idle_bytes,
@@ -2109,12 +2313,17 @@ impl Counters {
             Gauge::ShadowBytes => &a.shadow_bytes,
             Gauge::ResolveImages => &a.resolve_images,
             Gauge::ResolveImageBytes => &a.resolve_image_bytes,
+            Gauge::RenderPasses => &a.render_passes,
+            Gauge::Framebuffers => &a.framebuffers,
             Gauge::PlaneStandIns => &a.plane_stand_ins,
             Gauge::PlaneStandInBytes => &a.plane_stand_in_bytes,
+            Gauge::YCbCrFloatImages => &a.ycbcr_float_images,
+            Gauge::YCbCrFloatImageBytes => &a.ycbcr_float_image_bytes,
             Gauge::TexturesCopiedOver => &a.textures_copied_over,
             Gauge::TimestampPools => &a.timestamp_pools,
             Gauge::OcclusionPools => &a.occlusion_pools,
             Gauge::BufferSetPools => &a.buffer_set_pools,
+            Gauge::InputSetPools => &a.input_set_pools,
             Gauge::SecondPlaneSets => &a.second_plane_sets,
             Gauge::Imports => &a.imports,
             Gauge::Exports => &a.exports,
@@ -2139,6 +2348,11 @@ impl Counters {
             Gauge::ExportBytes => &a.export_bytes,
             Gauge::SurfaceImportBytes => &a.surface_import_bytes,
             Gauge::ReleasesWaiting => &a.releases_waiting,
+            Gauge::ManagedOversReleased => &a.managed_overs_released,
+            Gauge::UnfreedBytes => &a.unfreed_bytes,
+            Gauge::FreesInFlight => &a.frees_in_flight,
+            Gauge::UnsubmittedCommandBuffers => &a.unsubmitted_command_buffers,
+            Gauge::ReleasesBehindUnsubmitted => &a.releases_behind_unsubmitted,
             Gauge::IndirectCommandBuffers => &a.indirect_command_buffers,
             Gauge::PreprocessUsedBytes => &a.preprocess_used_bytes,
             Gauge::PreprocessIdleBytes => &a.preprocess_idle_bytes,
@@ -2263,6 +2477,7 @@ impl Counters {
                 .map(|n| n.load(Relaxed)),
             calibrations: a.calibrations.load(Relaxed),
             calibration_nanos: a.calibration_nanos.load(Relaxed),
+            completion_pairings: a.completion_pairings.load(Relaxed),
             event_holds: (a.event_holds.each_ref()).map(|n| n.load(Relaxed)),
             held_starts: a.held_starts.load(Relaxed),
             held_start_gap_nanos: a.held_start_gap_nanos.load(Relaxed),
@@ -2284,6 +2499,7 @@ impl Counters {
             dispatch_other_barriers: rest,
             segment_end_barriers: segment_end,
             upload_barriers: upload,
+            submit_barriers: a.submit_barriers.load(Relaxed),
             other_barriers: other,
             bytes_copied: a.bytes_copied.load(Relaxed),
             bytes_zeroed: a.bytes_zeroed.load(Relaxed),
@@ -2293,6 +2509,8 @@ impl Counters {
             texture_clears: a.texture_clears.load(Relaxed),
             texture_clear_bytes: a.texture_clear_bytes.load(Relaxed),
             texture_clear_barriers: a.texture_clear_barriers.load(Relaxed),
+            managed_over_releases: a.managed_over_releases.load(Relaxed),
+            managed_over_release_copies: a.managed_over_release_copies.load(Relaxed),
             pipelines_created: a.pipelines_created.load(Relaxed),
             first_use_waits: a.first_use_waits.load(Relaxed),
             first_use_wait_nanos: a.first_use_wait_nanos.load(Relaxed),
@@ -2386,6 +2604,7 @@ impl Counters {
             synchronizations: a.synchronizations.load(Relaxed),
             commit_lock_wait_nanos: a.commit_lock_wait_nanos.load(Relaxed),
             commit_lock_wait_max_nanos: a.commit_lock_wait_max_nanos.load(Relaxed),
+            longest_unsubmitted_nanos: a.longest_unsubmitted_nanos.load(Relaxed),
             over_copies: a.over_copies.load(Relaxed),
             over_copy_bytes: a.over_copy_bytes.load(Relaxed),
             over_copies_imported: a.over_copies_imported.load(Relaxed),
@@ -2459,6 +2678,8 @@ impl Counters {
             plane_copies_out: a.plane_copies_out.load(Relaxed),
             plane_copy_out_bytes: a.plane_copy_out_bytes.load(Relaxed),
             attachment_loop_reads: a.attachment_loop_reads.load(Relaxed),
+            attachment_in_place_reads: a.attachment_in_place_reads.load(Relaxed),
+            in_pass_barriers: a.in_pass_barriers.load(Relaxed),
             unslotted_attachment_reads: a.unslotted_attachment_reads.load(Relaxed),
             allocations_freed: a.allocations_freed.load(Relaxed),
             submissions_during_frees: a.submissions_during_frees.load(Relaxed),
@@ -2466,7 +2687,24 @@ impl Counters {
             shared_remade_after_frees: a.shared_remade_after_frees.load(Relaxed),
             private_remade_after_frees: a.private_remade_after_frees.load(Relaxed),
             idle_frees_by_age: std::array::from_fn(|at| a.idle_frees_by_age[at].load(Relaxed)),
+            idle_frees_by_cause: {
+                let [passed_over, quiet, short_of_memory, spilled] =
+                    std::array::from_fn(|at| a.idle_frees_by_cause[at].load(Relaxed));
+                IdleFrees {
+                    passed_over,
+                    quiet,
+                    short_of_memory,
+                    spilled,
+                }
+            },
             idle_reuses_by_age: std::array::from_fn(|at| a.idle_reuses_by_age[at].load(Relaxed)),
+            private_makes_by_len: std::array::from_fn(|at| {
+                let [count, bytes] = &a.private_makes_by_len[at];
+                LenMakes {
+                    count: count.load(Relaxed),
+                    bytes: bytes.load(Relaxed),
+                }
+            }),
             managed_bytes_captured: a.managed_bytes_captured.load(Relaxed),
             held_releases: a.held_releases.load(Relaxed),
             held_release_bytes: a.held_release_bytes.load(Relaxed),
@@ -2519,6 +2757,20 @@ impl Counters {
             mesh_draws_launched: a.mesh_draws_launched.load(Relaxed),
             mesh_object_grids_whole: a.mesh_object_grids_whole.load(Relaxed),
             mesh_object_grids_in_pieces: a.mesh_object_grids_in_pieces.load(Relaxed),
+            indirect_executions: a.indirect_executions.load(Relaxed),
+            indirect_execution_commands: a.indirect_execution_commands.load(Relaxed),
+            submit_retries: a.submit_retries.load(Relaxed),
+            command_buffers_out_of_memory: a.command_buffers_out_of_memory.load(Relaxed),
+            allocation_retries: a.allocation_retries.load(Relaxed),
+            allocation_retries_made: a.allocation_retries_made.load(Relaxed),
+            record_retries: a.record_retries.load(Relaxed),
+            renderings_before_first_draw: a.renderings_before_first_draw.load(Relaxed),
+            repeated_state_sets: a.repeated_state_sets.load(Relaxed),
+            over_copies_before_clears: a.over_copies_before_clears.load(Relaxed),
+            over_copy_bytes_before_clears: a.over_copy_bytes_before_clears.load(Relaxed),
+            renderings_not_begun: a.renderings_not_begun.load(Relaxed),
+            ycbcr_load_draws: a.ycbcr_load_draws.load(Relaxed),
+            ycbcr_store_draws: a.ycbcr_store_draws.load(Relaxed),
             takes: part(Part::Take),
             take_lock_waits: part(Part::TakeLock),
             take_makes: part(Part::TakeMake),
@@ -2581,10 +2833,13 @@ impl Counters {
             command_buffers: a.command_buffers.load(Relaxed),
             descriptor_slots: a.descriptor_slots.load(Relaxed),
             blocks: a.blocks.load(Relaxed),
+            allocations_in_use: a.allocations_in_use.load(Relaxed),
+            ring_blocks: a.ring_blocks.load(Relaxed),
             events: a.events.load(Relaxed),
             device_samplers: a.device_samplers.load(Relaxed),
             spilled_bytes: a.spilled_bytes.load(Relaxed),
             managed_spilled_bytes: a.managed_spilled_bytes.load(Relaxed),
+            host_bytes: a.host_bytes.load(Relaxed),
             shared_allocation_bytes: a.shared_allocation_bytes.load(Relaxed),
             private_allocation_bytes: a.private_allocation_bytes.load(Relaxed),
             shared_idle_bytes: a.shared_idle_bytes.load(Relaxed),
@@ -2603,12 +2858,17 @@ impl Counters {
             shadow_bytes: a.shadow_bytes.load(Relaxed),
             resolve_images: a.resolve_images.load(Relaxed),
             resolve_image_bytes: a.resolve_image_bytes.load(Relaxed),
+            render_passes: a.render_passes.load(Relaxed),
+            framebuffers: a.framebuffers.load(Relaxed),
             plane_stand_ins: a.plane_stand_ins.load(Relaxed),
             plane_stand_in_bytes: a.plane_stand_in_bytes.load(Relaxed),
+            ycbcr_float_images: a.ycbcr_float_images.load(Relaxed),
+            ycbcr_float_image_bytes: a.ycbcr_float_image_bytes.load(Relaxed),
             textures_copied_over: a.textures_copied_over.load(Relaxed),
             timestamp_pools: a.timestamp_pools.load(Relaxed),
             occlusion_pools: a.occlusion_pools.load(Relaxed),
             buffer_set_pools: a.buffer_set_pools.load(Relaxed),
+            input_set_pools: a.input_set_pools.load(Relaxed),
             second_plane_sets: a.second_plane_sets.load(Relaxed),
             imports: a.imports.load(Relaxed),
             exports: a.exports.load(Relaxed),
@@ -2633,6 +2893,11 @@ impl Counters {
             export_bytes: a.export_bytes.load(Relaxed),
             surface_import_bytes: a.surface_import_bytes.load(Relaxed),
             releases_waiting: a.releases_waiting.load(Relaxed),
+            managed_overs_released: a.managed_overs_released.load(Relaxed),
+            unfreed_bytes: a.unfreed_bytes.load(Relaxed),
+            frees_in_flight: a.frees_in_flight.load(Relaxed),
+            unsubmitted_command_buffers: a.unsubmitted_command_buffers.load(Relaxed),
+            releases_behind_unsubmitted: a.releases_behind_unsubmitted.load(Relaxed),
             indirect_command_buffers: a.indirect_command_buffers.load(Relaxed),
             preprocess_used_bytes: a.preprocess_used_bytes.load(Relaxed),
             preprocess_idle_bytes: a.preprocess_idle_bytes.load(Relaxed),
@@ -2730,9 +2995,9 @@ pub struct Metrics {
     /// The nanoseconds of [`host_time`](crate::host_time) the submit thread waited for the
     /// runtime's queue lock before a submission's `vkQueueSubmit2` calls, in total: one wait a
     /// submission, whose calls then hold the lock. A sparse bind of an import takes the lock too.
-    /// Where the queue family has one queue, the lock is also
-    /// [`Device::with_present_queue`](crate::Device::with_present_queue)'s, so a wait here is
-    /// also the submit thread's wait behind the consumer's presents.
+    /// The lock is also [`Device::with_present_queue`](crate::Device::with_present_queue)'s, on
+    /// every device, so a wait here is also the submit thread's wait behind the consumer's
+    /// presents.
     pub queue_lock_wait_nanos: u64,
     /// The longest such wait, in nanoseconds; a maximum since the device was made, so the
     /// difference of two reads does not apply to it.
@@ -2749,15 +3014,15 @@ pub struct Metrics {
     /// The spans [`commit_to_scheduled`](Self::commit_to_scheduled) counts, summed, in
     /// nanoseconds.
     pub commit_to_scheduled_nanos: u64,
-    /// Command buffers that completed with GPU times by the span from their
+    /// Command buffers with GPU times, those that completed and those that ended with an error,
+    /// by the span from their
     /// [`kernel_end_time`](crate::CommandBuffer::kernel_end_time) to their
     /// [`gpu_start_time`](crate::CommandBuffer::gpu_start_time), in the buckets of
     /// [`commit_to_scheduled`](Self::commit_to_scheduled); 0 where the GPU start is placed before
     /// the kernel end, as for one that presents, scheduled once its call returned. Counted on the
-    /// completion thread as each retires, before its handlers run; one that ends with an error,
-    /// or completes without GPU times, counts none here or in the two below, and nor does one
-    /// with nothing for the GPU whose submission is a Managed buffer's copy-in: the copy's GPU run
-    /// is the runtime's own
+    /// completion thread as each retires, before its handlers run; one without GPU times counts
+    /// none here or in the two below, and nor does one with nothing for the GPU whose submission
+    /// is a Managed buffer's copy-in: the copy's GPU run is the runtime's own
     /// ([`runtime_command_buffer_gpu_nanos`](Self::runtime_command_buffer_gpu_nanos)), and its
     /// handlers wait for it.
     pub scheduled_to_gpu_start: [u64; STAGE_BUCKETS],
@@ -2805,11 +3070,19 @@ pub struct Metrics {
     /// [`gpu_end_to_handler_steps_nanos`](Self::gpu_end_to_handler_steps_nanos), summed, in
     /// nanoseconds.
     pub gpu_end_to_handler_tail_steps_nanos: [u64; HANDLER_STEPS],
-    /// Calibrations of the GPU's clock against the host's (`vkGetCalibratedTimestampsKHR` calls):
-    /// one as the device starts, then one at a completion once 100 ms have passed since the last.
+    /// Calibrations of the GPU's clock against the host's, on a device with clock calibration
+    /// (`vkGetCalibratedTimestampsKHR` calls, or the EXT's): one as the device starts, then one
+    /// at a completion once 100 ms have passed since the last. 0 on a device without it.
     pub calibrations: u64,
     /// Those calls' time, summed, in nanoseconds of [`host_time`](crate::host_time).
     pub calibration_nanos: u64,
+    /// Pairings of the GPU's clock with the host's taken at a completion, on a device without
+    /// clock calibration: the latest end timestamp of the command buffers the completion thread
+    /// saw complete together, with the host time it saw them, taken at the first completion, then
+    /// at a completion once 100 ms have passed since the last
+    /// ([`CommandBuffer::gpu_start_time`](crate::CommandBuffer::gpu_start_time)). 0 on a device
+    /// with it.
+    pub completion_pairings: u64,
     /// Segments the submit thread held for an event's value that neither the host had set nor a
     /// signal submitted to the driver promised: a value the host sets later, or one a command
     /// buffer not yet submitted signals. A wait whose signal is submitted is not held: it goes to
@@ -2851,7 +3124,9 @@ pub struct Metrics {
     /// feedback layout, one at a draw that reads an attachment after a memory barrier owed to it,
     /// and two around the copies a draw that reads an attachment makes into its image's shadow
     /// ([`attachment_read_copies`](Self::attachment_read_copies)), or the clear of the shadow
-    /// that stands for a copy of what its pass cleared. Any other draw takes none. The hand-overs
+    /// that stands for a copy of what its pass cleared, and one inside its subpass before a draw
+    /// that reads a colour attachment in place after draws Metal orders before it
+    /// ([`in_pass_barriers`](Self::in_pass_barriers)). Any other draw takes none. The hand-overs
     /// of memory another API shares are the runtime's own command buffers' barriers
     /// ([`external_acquires`](Self::external_acquires),
     /// [`external_releases`](Self::external_releases)). An upload
@@ -2931,10 +3206,24 @@ pub struct Metrics {
     /// read's shadow copies or the clear of its shadow, an execution count's, heap textures'
     /// moves), the two around each side of the copies between a texture over a buffer and its
     /// image of its own in a command buffer, heap textures' moves before a command or ahead of a
-    /// segment, each release of a block or a surface to another API, and the move of a pass's
+    /// segment, each release of a block or a surface to another API, the move of a pass's
     /// plane stand-ins to the attachment layout after their copies in
-    /// ([`plane_copies_in`](Self::plane_copies_in)).
+    /// ([`plane_copies_in`](Self::plane_copies_in)), and the in-pass barriers of in-place reads
+    /// ([`in_pass_barriers`](Self::in_pass_barriers)).
     pub other_barriers: u64,
+    /// Of [`upload_barriers`](Self::upload_barriers), those the submit thread records as it
+    /// sends a submission: the moves home of the textures its uploads keep (with the saves and
+    /// write-backs around those in place over host memory's import), a barrier between two of its
+    /// uploads whose zero fills meet, the two around each side of the copies of textures over a
+    /// buffer its leading upload carries, the end of its last upload, and in uploads of their own,
+    /// the hand-overs of memory another API shares and the moves of a command buffer withdrawn
+    /// from it. The barrier after the zeroing of the textures it moves home counts in
+    /// [`texture_clear_barriers`](Self::texture_clear_barriers) and not here. Which submission
+    /// takes an upload follows the grouping of command buffers into submissions, which depends on
+    /// completions, so two runs of one program may count these differently; the rest of
+    /// [`barriers`](Self::barriers), less `texture_clear_barriers`, are those recorded at the
+    /// program's calls.
+    pub submit_barriers: u64,
     /// Bytes the runtime copied for a call: `replace_region` and `get_bytes` staging, the copies
     /// between a texture over a buffer and its image of its own
     /// ([`over_copy_bytes`](Self::over_copy_bytes)), the copies of attachments' images into their
@@ -3093,10 +3382,9 @@ pub struct Metrics {
     /// frame allocated.
     pub block_bytes_made: u64,
     /// `vkAllocateMemory` calls made on the consumer's threads, inside its calls: takes that no
-    /// free range fits, textures' allocations of their own and copies' staging buffers of their
-    /// own; and the runtime's fixed-size internals (the zero source, the
-    /// parameter ring's blocks and the staging region) only where the block-maker thread's make
-    /// of one failed. A driver may hold the device's other calls for an allocation's whole length.
+    /// free range fits, textures' allocations of their own, copies' staging buffers of their own
+    /// and the staging region; and the runtime's other fixed-size internals (the zero source and
+    /// the parameter ring's blocks) only where the block-maker thread's make of one failed. A driver may hold the device's other calls for an allocation's whole length.
     pub consumer_allocations: u64,
     /// The nanoseconds of [`host_time`](crate::host_time) those calls took, in total.
     pub consumer_allocation_nanos: u64,
@@ -3126,9 +3414,10 @@ pub struct Metrics {
     /// where the block-maker thread, which makes each block ahead of need, made none (its make
     /// failed, or it had stopped).
     pub ring_block_allocations: SiteAllocations,
-    /// Those of the staging region, which the block-maker thread makes as its first work: made
-    /// by the device's first `replace_region` or `get_bytes` copy of 16 MiB or less only where
-    /// that make failed.
+    /// Those of the staging region: made by the device's first `replace_region` or `get_bytes`
+    /// copy of 16 MiB or less, and by the first such copy after each time the device was quiet
+    /// (nothing in flight and no take, copy or commit for a second), which gives the region
+    /// back.
     pub staging_region_allocations: SiteAllocations,
     /// Those of staging buffers of their own, one for each `replace_region` or `get_bytes` copy
     /// larger than the 16 MiB staging region.
@@ -3151,8 +3440,8 @@ pub struct Metrics {
     /// thread of the dispatch that needed one.
     pub private_arena_allocations: SiteAllocations,
     /// Calls that waited for the block-maker thread's make of one of the runtime's fixed-size
-    /// internals they need, which it makes off every caller's thread: the zero source, a
-    /// parameter ring block or the staging region (the sites above). Such a
+    /// internals they need, which it makes off every caller's thread: the zero source or a
+    /// parameter ring block (the sites above). Such a
     /// wait is a stall of the call as an allocation on its thread would be, made only while the
     /// make runs: in the first moments of the device's life, or where the ring's writes outrun
     /// its next block.
@@ -3196,10 +3485,13 @@ pub struct Metrics {
     /// `vkAllocateMemory` and `vkFreeMemory` calls made ahead of need, off the consumer's calls:
     /// the block-maker thread's (the runtime's fixed-size internals, the pool's units, and the
     /// frees of idle allocations and of the imported and exported blocks given back), and each
-    /// class's first allocation in the device's making. A driver may hold a submit made during
-    /// such a call until it returns, and through calls made back to back, so each one starts once
-    /// every one of the runtime's `vkQueueSubmit2` calls that was inside the driver as the
-    /// previous one returned has returned: a submit waits out at most one of these calls.
+    /// class's first allocation in the device's making; and the frees of idle memory that an
+    /// allocation whose first call failed for want of memory makes in its own pass, on the
+    /// consumer's thread too ([`allocation_retries`](Self::allocation_retries)). A driver may hold
+    /// a submit made during such a call until it returns, and through calls made back to back, so
+    /// each one starts once every one of the runtime's `vkQueueSubmit2` calls that was inside the
+    /// driver as the previous one returned has returned: a submit waits out at most one of these
+    /// calls.
     pub maker_memory_calls: u64,
     /// Of [`maker_memory_calls`](Self::maker_memory_calls), those that waited before they started
     /// for a `vkQueueSubmit2` call the previous one met; the others started at once.
@@ -3339,7 +3631,7 @@ pub struct Metrics {
     /// counterpart: Metal's compiler service keeps its own cache.
     pub cache_writes_dropped: u64,
     /// The reaper's replacements of the device's `VkPipelineCache` by a fresh, empty one, at a
-    /// look that found the cache past its bound of 128 MiB: creations take the fresh one from then
+    /// look that found the cache past its bound of 256 MiB: creations take the fresh one from then
     /// on, so the pipelines the old one held compile again where made again. Metal has no
     /// counterpart: Metal's compiler service keeps its own cache.
     pub pipeline_caches_replaced: u64,
@@ -3347,7 +3639,7 @@ pub struct Metrics {
     /// in the device's map of contents first; the state takes the map's. No Metal counterpart.
     pub kernel_makes_dropped: u64,
     /// Writes of the pipeline cache's data over the device's blob skipped: because the data was
-    /// past the bound of 128 MiB, as at the device's teardown where the cache grew past it after
+    /// past the bound of 256 MiB, as at the device's teardown where the cache grew past it after
     /// the reaper's last look, or because a quiesce's deadline passed before the reaper's last
     /// write began: a creation still ran, which that write waits for until the deadline, or the
     /// quiesce's earlier waits took the time ([`Device::quiesce`](crate::Device::quiesce)). Past the
@@ -3415,6 +3707,12 @@ pub struct Metrics {
     /// The longest such wait, in nanoseconds; a maximum since the device was made, so the
     /// difference of two reads does not apply to it.
     pub commit_lock_wait_max_nanos: u64,
+    /// The longest a command buffer stayed committed and not yet scheduled
+    /// ([`Gauges::unsubmitted_command_buffers`](crate::Gauges::unsubmitted_command_buffers)), in
+    /// nanoseconds of [`host_time`](crate::host_time): from its commit to its scheduling, and, for
+    /// one still waiting, to the submit thread's last look. A maximum since the device was made,
+    /// so the difference of two reads does not apply to it. Metal has no counterpart.
+    pub longest_unsubmitted_nanos: u64,
     /// Copies a draw that reads an attachment of its own pass through a texture makes into the
     /// image's shadow first, which Metal does not make: on a device without the attachment feedback
     /// loop, and on every device for a surface plane or a texture in place over a buffer whose
@@ -3489,6 +3787,21 @@ pub struct Metrics {
     /// such a draw reads the image's shadow instead, its copies in
     /// [`attachment_read_copies`](Self::attachment_read_copies).
     pub attachment_loop_reads: u64,
+    /// Draws that read a colour attachment of their own pass in place, on a device without the
+    /// attachment feedback loop: a fragment function's colour read (`[[color(n)]]`) or a texture
+    /// argument read only at the fragment's own pixel, of a colour the pass renders as its own
+    /// input attachment, through that input attachment (`crate::render_pass`), with nothing
+    /// copied. A count, no bytes. A read of such a draw after an earlier draw of the pass that
+    /// Metal orders before it waits on an in-pass barrier
+    /// ([`in_pass_barriers`](Self::in_pass_barriers)). Metal records no barrier for such a draw.
+    pub attachment_in_place_reads: u64,
+    /// Of [`other_barriers`](Self::other_barriers), those recorded inside a render pass's subpass
+    /// before a draw that reads a colour attachment in place
+    /// ([`attachment_in_place_reads`](Self::attachment_in_place_reads)) after earlier draws of
+    /// the pass that Metal orders before it (a memory barrier between them, or a colour read): one
+    /// by-region barrier from the colour writes to the input attachment reads, which the subpass's
+    /// dependency on itself allows.
+    pub in_pass_barriers: u64,
     /// Draws whose functions may read a texture beyond their slots (an argument buffer's
     /// texture, a resource ID) while a [`use_resource`](crate::RenderCommandEncoder::use_resource)
     /// read or a [`use_heap`](crate::RenderCommandEncoder::use_heap) of the encoder covers a
@@ -3523,6 +3836,19 @@ pub struct Metrics {
     /// shaders reach are in Shared memory ([`MemoryClass::Shared`], `MTLStorageModeShared`), an
     /// imported block's among them; the rest are over a Managed buffer's device copy.
     pub over_copy_bytes_shared: u64,
+    /// Textures over a Managed buffer's device copy, each in an image of its own
+    /// ([`Buffer::new_texture`](crate::Buffer::new_texture) on a device without unified memory),
+    /// released owing the copy back of texels a command wrote, counted at each such release: the
+    /// upload that leads the next submission makes the copy
+    /// ([`managed_over_release_copies`](Self::managed_over_release_copies)), and a buffer
+    /// released first drops its own uncopied ([`Gauges::managed_overs_released`]). Metal has no
+    /// counterpart: its texture over a buffer shares the buffer's storage.
+    pub managed_over_releases: u64,
+    /// The copies back taken into the upload that leads a submission for textures released owing
+    /// one ([`managed_over_releases`](Self::managed_over_releases)): one for each such texture
+    /// whose buffer still lived. That upload makes each, counted in
+    /// [`over_copies`](Self::over_copies) too.
+    pub managed_over_release_copies: u64,
     /// Of [`over_copies`](Self::over_copies), those of a texture over a buffer in host memory's
     /// import ([`Device::import_host_memory`](crate::Device::import_host_memory)) at its uses: on a
     /// discrete or virtual device
@@ -3663,15 +3989,22 @@ pub struct Metrics {
     /// Of [`over_copies_unkept_kind`](Self::over_copies_unkept_kind), those of
     /// [`OverCause::ImageMemory`]: they count in [`over_copies_image_memory`](Self::over_copies_image_memory) too.
     pub over_copies_unkept_kind_image_memory: u64,
-    /// Idle allocations the block-maker thread freed: one at a time, each once it had been idle,
-    /// holding no live block, for 250 ms, whatever the device's queues were doing.
+    /// Idle allocations freed: by the block-maker thread one at a time, each once it had been
+    /// idle, holding no live block, for 250 ms and for 1,024 of the device's events (its takes of
+    /// blocks, its copies' spans of the staging region and its command buffers committed), or
+    /// once the device was quiet, nothing in flight and no event for a second, each class's
+    /// reserve included; and, whatever their age, by an allocation whose first call failed for
+    /// want of memory, in its own pass ([`allocation_retries`](Self::allocation_retries)). By
+    /// cause in [`idle_frees_by_cause`](Self::idle_frees_by_cause).
     pub allocations_freed: u64,
-    /// `vkQueueSubmit2` calls that met one of the block-maker thread's `vkFreeMemory` calls: made
-    /// while it was inside one, or inside the driver as one began. Its frees are an idle
-    /// allocation's, an imported or exported block's given back, a texture's allocation of its
-    /// own, a surface plane's import, a copy's staging buffer of its own, and one it made and
-    /// could not use. A driver may hold such a call until the free returns. A call made during a
-    /// free is counted as it enters the driver, one that a free began beside as it returns.
+    /// `vkQueueSubmit2` calls that met one of the block-maker thread's `vkFreeMemory` calls, or one
+    /// of an allocation's own pass of idle memory on another thread
+    /// ([`maker_memory_calls`](Self::maker_memory_calls)): made while one was inside the driver, or
+    /// inside the driver as one began. The block-maker thread's frees are an idle allocation's,
+    /// an imported or exported block's given back, a texture's allocation of its own, a surface
+    /// plane's import, a copy's staging buffer of its own, and one it made and could not use. A
+    /// driver may hold such a call until the free returns. A call made during a free is counted as
+    /// it enters the driver, one that a free began beside as it returns.
     pub submissions_during_frees: u64,
     /// The nanoseconds of [`host_time`](crate::host_time) those calls took, from each call to its
     /// return, in total: the time the driver may have held them behind the frees, with their own
@@ -3686,13 +4019,25 @@ pub struct Metrics {
     pub private_remade_after_frees: u64,
     /// The frees of [`allocations_freed`](Self::allocations_freed) by how long each allocation had
     /// been idle when its free began, in buckets of under 250 ms (a spilled allocation that
-    /// emptied, freed at once), 250 to 275 ms, 275 to 350 ms, 350 to 500 ms, 500 ms to 1 s, and
-    /// 1 s or more.
+    /// emptied, freed at once, or one freed for an allocation short of memory), 250 to 275 ms,
+    /// 275 to 350 ms, 350 to 500 ms, 500 ms to 1 s, and 1 s or more.
     pub idle_frees_by_age: [u64; 6],
+    /// The frees of [`allocations_freed`](Self::allocations_freed) by why each allocation was
+    /// freed.
+    pub idle_frees_by_cause: IdleFrees,
     /// Idle allocations taken again, by how long each had been idle: in buckets of under 50 ms,
-    /// 50 to 100 ms, 100 to 250 ms, 250 to 500 ms, 500 ms to 1 s, 1 to 2 s, and 2 s or more. Only
-    /// a class's reserve, which the idle rule does not free, is taken again past 250 ms.
+    /// 50 to 100 ms, 100 to 250 ms, 250 to 500 ms, 500 ms to 1 s, 1 to 2 s, and 2 s or more. An
+    /// allocation idle past 250 ms is taken again where fewer than 1,024 of the device's events
+    /// came since it went idle ([`allocations_freed`](Self::allocations_freed)), and a class's
+    /// reserve while the device is in use.
     pub idle_reuses_by_age: [u64; 7],
+    /// The allocations of the pool's Private class made, on any thread, by length: the 16 MiB
+    /// unit, then a long allocation, which a take longer than the unit makes for itself, of up to
+    /// 32 MiB, 32 to 64 MiB, 64 to 128 MiB, 128 to 256 MiB, and over 256 MiB. Each bucket's
+    /// [`count`](LenMakes::count) less the same bucket's at an earlier read is the makes between,
+    /// and a long allocation is freed and made again where the idle rule frees it before its next
+    /// take of the length.
+    pub private_makes_by_len: [LenMakes; 6],
     /// Bytes the commits' copy-ins copy on the GPU from Managed buffers' bytes into their device
     /// copies: each range `didModifyRange:` named, once, at the first commit that names its buffer,
     /// on a device whose Managed buffers have device copies
@@ -4013,6 +4358,89 @@ pub struct Metrics {
     /// device's task limits: one `vkCmdDrawMeshTasksIndirectEXT` of its pieces' records. No Metal
     /// counterpart.
     pub mesh_object_grids_in_pieces: u64,
+    /// Executions of an indirect command buffer's commands that a render encoder recorded:
+    /// [`RenderCommandEncoder::execute_commands_in_buffer`](crate::RenderCommandEncoder::execute_commands_in_buffer)
+    /// and
+    /// [`execute_commands_in_buffer_with_range`](crate::RenderCommandEncoder::execute_commands_in_buffer_with_range)
+    /// calls that answered `Ok`, `executeCommandsInBuffer:withRange:` and
+    /// `executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:` (an empty range's
+    /// included), each one execution. Metal counts none.
+    pub indirect_executions: u64,
+    /// The commands those executions' ranges named: a range the CPU gives, its length; a range a
+    /// buffer holds, which only the GPU reads, the indirect command buffer's size, the most it
+    /// runs. A frame that executes the same ranges of the same buffers counts the same. Metal
+    /// counts none.
+    pub indirect_execution_commands: u64,
+    /// Submissions whose `vkQueueSubmit2` answered out of host or device memory and that the
+    /// submit thread made again, once, after a wait for the work submitted before it and a free
+    /// of the pool's idle allocations: one each, whether the second call went or failed too.
+    /// Metal counts none.
+    pub submit_retries: u64,
+    /// Command buffers that ended [`CommandBufferError::OutOfMemory`](crate::CommandBufferError::OutOfMemory):
+    /// a part of their submission failed for want of memory twice, so they never ran. Metal
+    /// counts none.
+    pub command_buffers_out_of_memory: u64,
+    /// Allocations of the pool and textures' allocations of their own whose first memory type
+    /// answered out of device memory (a Shared one's out of host memory too) or reached the
+    /// device's `maxMemoryAllocationCount`
+    /// ([`Limit::MemoryAllocations`](crate::Limit::MemoryAllocations)), and that were made in that
+    /// type once more after a free of the pool's idle allocations whose work had completed gave
+    /// memory back: one each, whether the second call went or failed too. Metal counts none.
+    pub allocation_retries: u64,
+    /// Of [`allocation_retries`](Self::allocation_retries), those whose second call made the
+    /// allocation: no spill and no error. Metal counts none.
+    pub allocation_retries_made: u64,
+    /// Recordings of the runtime's own command buffers on the submit thread (an upload's begin, a
+    /// hand-over of memory another API shares, the moves of heap textures from undefined that a
+    /// withdrawn submission's command buffers made) whose Vulkan call answered out of host or
+    /// device memory and that the submit thread made again, once, from a new begin, after a free
+    /// of the pool's idle allocations: one each, whether the second went or failed too. Metal
+    /// counts none.
+    pub record_retries: u64,
+    /// Of [`rendering_interrupts`](Self::rendering_interrupts), those before the encoder's first
+    /// draw: a render encoder begins its pass's rendering at its first command that needs it, and
+    /// work recorded outside it before then goes ahead of it, but where that work reads or writes
+    /// an image the rendering's load clears or its end resolves into (a move to the feedback
+    /// layout of an attachment the pass clears, a copy of the level and layer it clears into the
+    /// attachment's shadow, a copy of such a texture over a buffer), for which the rendering
+    /// begins first and ends holding no draw: one `vkCmdBeginRendering` and `vkCmdEndRendering`
+    /// pair, or a render pass object's begin and end, each with its attachments' load and store.
+    /// No Metal counterpart.
+    pub renderings_before_first_draw: u64,
+    /// Calls of a render encoder's dynamic state setters whose value equals the one the encoder
+    /// holds already: `set_viewport` and `set_viewports` (the same viewports, as many),
+    /// `set_scissor_rect` and `set_scissor_rects` (the same rectangles once cut to the render
+    /// area, as many), `set_cull_mode`, `set_front_facing_winding`, the stencil reference setters
+    /// (once saturated) and `set_blend_color`. Each marks its state to be recorded at the next
+    /// draw, as a call that changes it does. Metal counts none.
+    pub repeated_state_sets: u64,
+    /// Of the copies into a texture over a buffer in an image of its own by the Shared rules
+    /// ([`over_copies`](Self::over_copies)), those a render encoder's begin records into one
+    /// whose load action is `Clear` or `DontCare` over its whole image (the pass's Vulkan render
+    /// area covers its level, its texture's only), which the load overwrites: none, as such a
+    /// pass takes no copy in, and its first use of the texture in its command buffer's segment
+    /// leans on no leading copy of its submission. No Metal counterpart.
+    pub over_copies_before_clears: u64,
+    /// The bytes of [`over_copies_before_clears`](Self::over_copies_before_clears).
+    pub over_copy_bytes_before_clears: u64,
+    /// Render encoders that ended without beginning their pass's rendering: one that drew
+    /// nothing, whose load actions clear nothing, that resolves nothing and that holds no
+    /// visibility result query records no `vkCmdBeginRendering` and `vkCmdEndRendering` pair (nor
+    /// a render pass object's begin and end), as such a rendering would leave nothing Metal
+    /// defines changed: its loads keep the texels, its stores store them, and a `DontCare` load
+    /// or store leaves them undefined. Its barriers, and the copies its attachments owe, are
+    /// recorded as any other pass's. No Metal counterpart: a Metal render encoder is one pass.
+    pub renderings_not_begun: u64,
+    /// The runtime's draws that load an `RGB8_444_2P` attachment's planes into its image of
+    /// floats ([`Gauges::ycbcr_float_images`]) before its pass renders: one for each such
+    /// attachment of a pass whose load action is `Load`, recorded as the pass begins. Metal
+    /// renders the planes' texels themselves.
+    pub ycbcr_load_draws: u64,
+    /// The runtime's draws that store an `RGB8_444_2P` attachment's image of floats into its
+    /// planes, each channel the device's conversion to its 8-bit code: one for each such
+    /// attachment of a pass whose store action is not `DontCare` and that began its rendering,
+    /// recorded as the pass ends. Metal stores the texels into the planes as its pass ends.
+    pub ycbcr_store_draws: u64,
     /// Takes from the pool on the consumer's threads, each whole: a block of
     /// [`Device::take_block`](crate::Device::take_block) and a texture block, carved from a free
     /// range or from an allocation the take made ([`take_makes`](Self::take_makes)); their bytes
@@ -4152,6 +4580,36 @@ pub struct SiteAllocations {
     pub takes_ahead_bytes: u64,
 }
 
+/// The idle allocations of the pool freed, by why ([`Metrics::idle_frees_by_cause`]). Metal has
+/// no counterpart: it says nothing of the memory its device keeps.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdleFrees {
+    /// Passed over: idle for 250 ms and for 1,024 of the device's events, both, with the
+    /// device in use.
+    pub passed_over: u64,
+    /// Freed once the device was quiet: nothing in flight and no event for a second. A class's
+    /// reserve, which the rule keeps while the device is in use, is among them.
+    pub quiet: u64,
+    /// Freed whatever their age by an allocation whose first call failed for want of memory, in
+    /// its own pass or the block-maker thread's ([`Metrics::allocation_retries`]).
+    pub short_of_memory: u64,
+    /// A spilled allocation, out of device-local memory, that emptied, freed at once so the next
+    /// allocation of its class tries device-local memory again.
+    pub spilled: u64,
+}
+
+/// Allocations of one length bucket made ([`Metrics::private_makes_by_len`]). Metal has no
+/// counterpart.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LenMakes {
+    /// The allocations made.
+    pub count: u64,
+    /// Their bytes.
+    pub bytes: u64,
+}
+
 /// A thread's slot in [`Gauges::threads`], given back as it drops.
 pub(crate) struct ThreadSlot {
     atomics: Arc<Atomics>,
@@ -4282,6 +4740,18 @@ pub struct Gauges {
     /// each import's (one for each dma-buf of a block over several), and the runtime's own. Each counts against the device's
     /// `maxMemoryAllocationCount` ([`Limit::MemoryAllocations`](crate::Limit::MemoryAllocations)).
     pub blocks: u64,
+    /// The pool's allocations, of both classes, that hold a block in use: a block the consumer
+    /// took, a texture block, or one of the runtime's own. Counted where the pool keeps them, so an
+    /// allocation the block-maker thread is making or freeing is not among them, where
+    /// [`blocks`](Self::blocks) counts it; nor an idle one, the reserves among them, nor an
+    /// import's or an export's allocation. Metal has no counterpart.
+    pub allocations_in_use: u64,
+    /// The parameter ring's 2 MiB blocks, each its own allocation, counted in
+    /// [`blocks`](Self::blocks): the first, kept for the device's life, a block that holds one of
+    /// the chunks the ring keeps for the device's life (the nil buffer, the zero range and the whole
+    /// execution range), and each block made ahead of the ring's takes or by a take, until the idle
+    /// rule frees it. Metal has no counterpart.
+    pub ring_blocks: u64,
     /// Events and shared events (timeline semaphores).
     pub events: u64,
     /// `VkSampler`s the runtime holds: the default samplers of the sampler arrays, and the
@@ -4297,6 +4767,15 @@ pub struct Gauges {
     /// the block's allocation was made), so their kernels read host memory; counted per buffer
     /// while it lives. Metal has no counterpart.
     pub managed_spilled_bytes: u64,
+    /// Bytes the runtime holds in host memory that count against the consumer's limit
+    /// ([`DeviceOptions::host_memory_limit`](crate::DeviceOptions::host_memory_limit)): the
+    /// pool's Shared allocations ([`shared_allocation_bytes`](Self::shared_allocation_bytes)) and
+    /// the Private memory that spilled out of the Private memory type
+    /// ([`spilled_bytes`](Self::spilled_bytes)), their sum once no allocation is being made. The
+    /// staging of copies between textures and the CPU, the parameter ring's blocks, imported
+    /// memory and Private memory in the Private type are not among them. Metal has no
+    /// counterpart.
+    pub host_bytes: u64,
     /// Bytes of the pool's live Shared allocations: the blocks handed out, the free ranges
     /// between them and the idle allocations, as `VkDeviceMemory` the device holds for the
     /// consumer's blocks. Metal's nearest counterpart is `MTLDevice.currentAllocatedSize`, which
@@ -4304,21 +4783,24 @@ pub struct Gauges {
     pub shared_allocation_bytes: u64,
     /// As [`shared_allocation_bytes`](Self::shared_allocation_bytes), of Private allocations.
     pub private_allocation_bytes: u64,
-    /// Bytes of idle Shared allocations, which hold no block anyone holds: those idle for less
-    /// than 250 ms, which the idle rule frees at that age, and the reserve made ahead of need,
-    /// the class's wholly free unit (one allocation of 16 MiB, at most).
+    /// Bytes of idle Shared allocations, which hold no block anyone holds: those the idle rule has
+    /// not yet freed, which it frees once 250 ms and 1,024 of the device's events have passed
+    /// since each went idle, and the reserve made ahead of need, the class's wholly free unit (one
+    /// allocation of 16 MiB, at most). Once the device is quiet, none.
     pub shared_idle_bytes: u64,
     /// Bytes of idle Private allocations, as [`shared_idle_bytes`](Self::shared_idle_bytes) for
     /// Shared ones.
     pub private_idle_bytes: u64,
     /// How long the oldest idle Shared allocation the idle rule weighs (not the reserve) has been
-    /// idle, in nanoseconds; 0 where none is. The rule frees it at 250 ms, so this stays under
-    /// that plus the frees ahead of it.
+    /// idle, in nanoseconds; 0 where none is. The rule frees it once 250 ms and 1,024 of the
+    /// device's events have passed, or once the device is quiet, so on a device that runs fewer
+    /// than 1,024 events in 250 ms this passes 250 ms.
     pub shared_idle_age_nanos: u64,
     /// As [`shared_idle_age_nanos`](Self::shared_idle_age_nanos), of Private allocations.
     pub private_idle_age_nanos: u64,
     /// Bytes of the Shared reserve: the idle allocation made ahead of need that the idle rule does
-    /// not free, the class's wholly free unit, the last idle one of 16 MiB in the order made.
+    /// not free while the device is in use, the class's wholly free unit, the last idle one of
+    /// 16 MiB in the order made.
     /// Counted in [`shared_idle_bytes`](Self::shared_idle_bytes) too.
     pub shared_reserve_bytes: u64,
     /// As [`shared_reserve_bytes`](Self::shared_reserve_bytes), of Private allocations.
@@ -4330,8 +4812,9 @@ pub struct Gauges {
     /// As [`shared_long_reused_bytes`](Self::shared_long_reused_bytes), of Private allocations.
     pub private_long_reused_bytes: u64,
     /// Bytes of staging for copies between textures and the CPU (`replace_region`, `get_bytes`):
-    /// the staging region, once made, and the staging buffers of their own that copies
-    /// larger than the region hold until the upload that copies through them is gone.
+    /// the staging region, from the first copy until the device is quiet, and the staging buffers
+    /// of their own that copies larger than the region hold until the upload that copies through
+    /// them is gone.
     pub staging_bytes: u64,
     /// The translator's specialized entries and module decodes the device keeps for its pipeline
     /// creations: at most 32 entries and 4 decodes, the least recently used going past them.
@@ -4340,7 +4823,7 @@ pub struct Gauges {
     /// at most 64 MiB of entries and 32 MiB of decodes.
     pub stage_entry_bytes: u64,
     /// The size of the data in the device's `VkPipelineCache`, as `vkGetPipelineCacheData` gave
-    /// it when the reaper last looked, once creation was quiet: at most 128 MiB at a look, past
+    /// it when the reaper last looked, once creation was quiet: at most 256 MiB at a look, past
     /// which the reaper replaces the cache with a fresh one, and this falls to the fresh one's.
     pub pipeline_cache_bytes: u64,
     /// Shadows, on a device without the attachment feedback loop, and on every device for a
@@ -4356,6 +4839,15 @@ pub struct Gauges {
     pub resolve_images: u64,
     /// The bytes of the resolve images' memory.
     pub resolve_image_bytes: u64,
+    /// Render pass objects, on a device without the attachment feedback loop, where every pass
+    /// renders through one (`VkRenderPass`): one for each attachment form the live render
+    /// pipeline contents render into, and the ones the device keeps for its recent passes' forms,
+    /// at most 64, with those of the passes in flight. 0 on a device with the loop.
+    pub render_passes: u64,
+    /// Framebuffers, on a device without the attachment feedback loop: one for each pass in
+    /// flight, of its views, made as it begins and freed as its command buffer retires. 0 on a
+    /// device with the loop.
+    pub framebuffers: u64,
     /// Plane stand-ins: optimal images a pass that mixes a surface plane whose `LINEAR` tiling
     /// renders only through `VK_FORMAT_FEATURE_2_LINEAR_COLOR_ATTACHMENT_BIT_NV` with another
     /// attachment renders or resolves into in the plane's place, at most one for each format of
@@ -4364,6 +4856,15 @@ pub struct Gauges {
     pub plane_stand_ins: u64,
     /// The bytes of the plane stand-ins' memory.
     pub plane_stand_in_bytes: u64,
+    /// Images of floats: one `RGBA16Float` image, 8 bytes a texel, for each texture of
+    /// `RGB8_444_2P` over a surface's two planes
+    /// ([`Buffer::new_ycbcr_texture`](crate::Buffer::new_ycbcr_texture)) a pass rendered, made at
+    /// the first such pass and freed with the texture: the pass renders it in the texture's place
+    /// ([`Metrics::ycbcr_load_draws`], [`Metrics::ycbcr_store_draws`]). Metal renders into the
+    /// planes and holds no such image.
+    pub ycbcr_float_images: u64,
+    /// The bytes of the images of floats' memory.
+    pub ycbcr_float_image_bytes: u64,
     /// Textures over a buffer the runtime holds in an image of their own, where the device's
     /// linear image does not take the texture or the buffer's bytes are imported
     /// ([`Buffer::new_texture`](crate::Buffer::new_texture)): the copies between them and their
@@ -4384,6 +4885,13 @@ pub struct Gauges {
     /// it retires. A pool is free once every set taken from it is back; at most 16 are kept free
     /// besides the one sets are handed out from, and the rest destroyed.
     pub buffer_set_pools: u64,
+    /// The device's pools of sets of set 3, the input attachments, each of 256 sets, on a device
+    /// without the attachment feedback loop (`Metrics::attachment_in_place_reads`): command
+    /// buffers share them as they share set 0's ([`buffer_set_pools`](Self::buffer_set_pools)),
+    /// each taking one set for each pass whose draws read a colour attachment in place and giving
+    /// them back as it retires; at most 16 are kept free besides the one sets are handed out from,
+    /// and the rest destroyed.
+    pub input_set_pools: u64,
     /// Set 2, the second-plane array, where it is made: 1 from the first texture of a format
     /// Metal holds in two planes to the device's drop, 0 before (`DeviceProfile::second_planes`
     /// in the translator). Its descriptors take memory only once it is made.
@@ -4415,9 +4923,8 @@ pub struct Gauges {
     /// blocks are Private blocks, counted in [`private_placed_bytes`](Self::private_placed_bytes)
     /// whole.
     pub texture_block_bytes: u64,
-    /// Bytes of the texture blocks the device holds, each whole: the 16 MiB ones, the one kept
-    /// empty for the next place among them, and each texture's of its own length where it is
-    /// longer. Against [`texture_block_bytes`](Self::texture_block_bytes), the rest is the free
+    /// Bytes of the texture blocks the device holds, each whole: the 16 MiB ones, and each
+    /// texture's of its own length where it is longer. A block that empties goes back to the pool. Against [`texture_block_bytes`](Self::texture_block_bytes), the rest is the free
     /// bytes between places, which no place ever moves out of.
     pub texture_block_held_bytes: u64,
     /// Bytes of the sparse texture blocks: those holding a place whose places' bytes are less
@@ -4446,9 +4953,9 @@ pub struct Gauges {
     pub private_take_sparse_allocations: u64,
     /// The pool's Private units, its allocations of 16 MiB
     /// ([`MemoryClass::block_len`](crate::MemoryClass::block_len)), that hold a block: blocks the
-    /// consumer took, or a texture block, which fills its unit (the one kept empty for the next
-    /// place among them). An idle unit is not one, nor a long allocation. A unit goes back only
-    /// once it holds nothing, and nothing moves out of one, so against
+    /// consumer took, or a texture block, which fills its unit. An idle unit is not one, nor a
+    /// long allocation. A unit goes back only once it holds nothing, and nothing moves out of one,
+    /// so against
     /// [`private_unit_used_bytes`](Self::private_unit_used_bytes) the rest of their 16 MiB each
     /// is free bytes that only takes and places that fit them use.
     pub private_units: u64,
@@ -4495,6 +5002,53 @@ pub struct Gauges {
     /// counts until the block-maker thread has freed it. So once this reads 0 with no command
     /// buffer live, every release made before is done.
     pub releases_waiting: u64,
+    /// Released textures over a Managed buffer's device copy, each in an image of its own
+    /// ([`Buffer::new_texture`](crate::Buffer::new_texture) on a device without unified memory),
+    /// whose images their buffers still keep for a copy back their written texels owe the device
+    /// copy. The upload that leads the next submission makes each such copy, counted in
+    /// [`Metrics::over_copies`](crate::Metrics::over_copies), and the image goes once that upload
+    /// retires; a buffer released first drops its own uncopied. So at most the textures released
+    /// since the last submission count here. Metal has no counterpart: its texture over a buffer
+    /// shares the buffer's storage.
+    pub managed_overs_released: u64,
+    /// Bytes of memory the runtime let go of and handed to its block-maker thread to free, not yet
+    /// freed: textures' and shadows' allocations of their own, staging buffers past the staging
+    /// region, surface plane imports, preprocess regions past the idle bound, and the imported
+    /// and exported blocks the consumer released, which first wait for the work committed before
+    /// their release. Each counts from its give-back to its `vkFreeMemory`, which that thread
+    /// makes one at a time, so give-backs the thread does not keep up with show here. A staging
+    /// buffer counts its allocation's size, past
+    /// [`staging_bytes`](Self::staging_bytes), which falls at the give-back. A released texture's
+    /// allocation of its own that waits for work in flight before it is handed over counts here
+    /// only from then, and in [`texture_own_bytes`](Self::texture_own_bytes) until its free. Metal
+    /// has no counterpart.
+    pub unfreed_bytes: u64,
+    /// The memory pool's frees in flight, on the block-maker thread or the thread of an allocation
+    /// short of memory: each from where what it frees left the pool's hands (an idle allocation
+    /// taken out of the pool, a parameter ring block out of the ring, an idle preprocess region,
+    /// the staging region, or memory given back, from the look at whether the work it waits for
+    /// is done, which ends the count where it is not) to its `vkFreeMemory`'s return, the
+    /// consumer's [`BlockMappings::unmap`](crate::BlockMappings::unmap) of an allocation included.
+    /// An idle allocation leaves the idle bytes as its free begins and [`blocks`](Self::blocks) as
+    /// it ends, so while this is above 0, `blocks` counts memory that nothing holds any more. Metal
+    /// has no counterpart.
+    pub frees_in_flight: u64,
+    /// Command buffers committed and not yet scheduled, as the submit thread last looked: each
+    /// waits in its queue's list, its last segment not yet joined to a submission, held at an
+    /// event's wait no one has met yet, behind such a one or an enqueued command buffer not yet
+    /// committed, or for room. A command buffer that may reach past what it keeps
+    /// (an argument buffer, a resource ID, a stored address) holds every release made after its
+    /// commit while it waits so ([`releases_behind_unsubmitted`](Self::releases_behind_unsubmitted)).
+    /// [`Metrics::longest_unsubmitted_nanos`](crate::Metrics::longest_unsubmitted_nanos) has the
+    /// longest such wait. Metal has no counterpart.
+    pub unsubmitted_command_buffers: u64,
+    /// Releases waiting behind a command buffer committed, not yet submitted, that may reach past
+    /// what it keeps, as the block-maker thread last looked: where the oldest release waiting
+    /// (a texture's or a sampler state's index, views, image or sampler, or an imported or
+    /// exported block given back) still waits for such a command buffer's submission, every
+    /// release behind it counts. They go once it is submitted and has completed. Of
+    /// [`releases_waiting`](Self::releases_waiting). Metal has no counterpart.
+    pub releases_behind_unsubmitted: u64,
     /// Indirect command buffers alive, each with its records' block
     /// ([`Device::new_indirect_command_buffer`](crate::Device::new_indirect_command_buffer)).
     pub indirect_command_buffers: u64,
@@ -4502,7 +5056,8 @@ pub struct Gauges {
     /// at an execution's record and given back when its command buffer completes.
     pub preprocess_used_bytes: u64,
     /// Bytes of the preprocess regions no execution holds, kept for the next ones, at most 64 MiB.
-    /// A region idle for a quarter of a second is freed, so this falls to zero at rest; zero once
-    /// the device is dropped.
+    /// A region idle for 250 ms and 1,024 of the device's events is freed, and every idle one once
+    /// the device is quiet, nothing in flight and no event for a second, so this falls to zero at
+    /// rest; zero once the device is dropped.
     pub preprocess_idle_bytes: u64,
 }

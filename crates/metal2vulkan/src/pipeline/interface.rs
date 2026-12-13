@@ -53,6 +53,14 @@ pub struct PipelineInterface {
     /// of every function of the pipeline.
     #[cfg_attr(feature = "serde", serde(default))]
     pub unbound_storage_textures: bool,
+    /// Some stage's function may reach a resource through something other than its bound slots,
+    /// for any use (`StageInterface::reaches_unbound_handles`); `false` is proven of every
+    /// function of the pipeline. An interface that does not state it reaches beyond them.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "crate::pipeline::interface::unproven")
+    )]
+    pub reaches_unbound_handles: bool,
     /// Some stage's function writes memory another invocation or a later command can read
     /// (`StageInterface::writes_memory`): a store to a buffer or through a device address, a
     /// texture write, or an atomic update, in the entry or any function it calls. `false` is proven
@@ -75,6 +83,12 @@ pub struct PipelineInterface {
     /// pipeline.
     #[cfg_attr(feature = "serde", serde(default))]
     pub handle_float_images: bool,
+}
+
+/// The value of a reach fact an interface does not state: unproven, so it reaches.
+#[cfg(feature = "serde")]
+fn unproven() -> bool {
+    true
 }
 
 /// What one Metal argument slot is and how the shader uses it.
@@ -375,6 +389,23 @@ pub struct StageInterface {
     /// into count too. `false` is proven.
     #[cfg_attr(feature = "serde", serde(default))]
     pub unbound_storage_textures: bool,
+    /// The function may reach a resource through something other than its bound slots, for any
+    /// use, of the entry its function constants specialized; `false` only where its IR proves
+    /// that no operation takes a resource's handle (a texture, a sampler, an acceleration
+    /// structure, a function table, an indirect command buffer or a state it holds) or a device or
+    /// constant pointer that may come from memory, an integer or a call. Wider than
+    /// [`reads_unbound_resources`](Self::reads_unbound_resources): a query, a null test, a fence
+    /// and a level-of-detail calculation through such a handle count. The read sampler is the one
+    /// call whose handle names none. An indirect command buffer's operations, ray tracing, a call
+    /// the entry cannot see into and a value the analysis cannot follow count too. A runtime holds
+    /// back each release made while a command buffer of a function with it is in flight until that
+    /// command buffer retires; for a function without it, only the objects its encoder calls
+    /// named. An interface that does not state it reaches beyond its slots.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "crate::pipeline::interface::unproven")
+    )]
+    pub reaches_unbound_handles: bool,
     /// The samplers a pipeline state of the function numbers for it, of the entry its function
     /// constants specialized, in Metal's order ([`NumberedSampler`]): the runtime gives each a
     /// sampler resource ID as Metal's pipeline creation does.
@@ -388,6 +419,18 @@ pub struct StageInterface {
     /// its helper invocations, clamped as the coordinate is. Empty for every other stage.
     #[cfg_attr(feature = "serde", serde(default))]
     pub own_pixel_textures: Vec<u32>,
+    /// A fragment function's colour attachments whose `[[color(n)]]` reads take the input
+    /// attachment of their colour where bit 31 of the pushed word is set
+    /// (`LoweringInputs::input_attachments`), sorted. Empty for every other stage.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub in_place_colors: Vec<u32>,
+    /// A fragment function's texture slots read only at the fragment's own pixel
+    /// ([`own_pixel_textures`](Self::own_pixel_textures)) whose texel reads take the input
+    /// attachment of the colour their resource ID's in-place word names
+    /// (`LoweringInputs::input_attachments`, `docs/RESOURCE-ID.md`), sorted. Empty for every other
+    /// stage.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub in_place_textures: Vec<u32>,
     /// The private memory a thread of the function keeps, in bytes: its `thread` variables and
     /// arrays a run-time index reaches, its call stacks, and the constants it holds per thread so
     /// (`ProfileFields::function_storage` holds it). What

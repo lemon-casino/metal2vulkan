@@ -13,13 +13,17 @@
 //!   it waits for that make and takes its pipeline, a first-use wait of the line class as the
 //!   make's own draw is.
 //!
+//! On a device without the attachment feedback loop each make makes the class's pipeline of both
+//! render pass object forms (`RenderCompiled::make_formed`), so twice as many are made.
+//!
 //! `llvm-as` assembles the fixture; without it a device test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::render::{Raster, WAITING};
     use crate::tests::command::on_device::each_device;
-    use crate::tests::draw::on_device::{descriptor, examples, state};
+    use crate::tests::draw::on_device::{descriptor, examples, forms, state};
+    use crate::tests::labels::Label;
     use crate::PixelFormat;
     use ash::vk;
     use std::sync::mpsc;
@@ -35,10 +39,11 @@ mod on_device {
             return;
         };
         let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
-        each_device("later_cells_points", |name, _, device| {
+        each_device(Label::LaterCellsPoints, |name, _, device| {
             let counters = device.counters();
             let state = state(name, &device, &plain);
             let compiled = &*state.inner.compiled;
+            let forms = forms(&device);
             let before = counters.metrics();
             let (started, start) = mpsc::channel();
             let (drawn, points_drawn) = mpsc::channel();
@@ -57,6 +62,7 @@ mod on_device {
                         vk::PrimitiveTopology::POINT_LIST,
                         Raster::default(),
                         false,
+                        true,
                     );
                     // A make of lines that gave up listens no more.
                     let _ = drawn.send(());
@@ -81,7 +87,7 @@ mod on_device {
                     after.first_use_line_waits - before.first_use_line_waits,
                     after.first_use_point_waits - before.first_use_point_waits,
                 ),
-                (2, 1, 1),
+                (2 * forms, 1, 1),
                 "{name}: pipelines made, first-use line waits, first-use point waits"
             );
         });
@@ -93,10 +99,11 @@ mod on_device {
             return;
         };
         let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
-        each_device("later_cells_lines", |name, _, device| {
+        each_device(Label::LaterCellsLines, |name, _, device| {
             let counters = device.counters();
             let state = state(name, &device, &plain);
             let compiled = &*state.inner.compiled;
+            let forms = forms(&device);
             let before = counters.metrics();
             let (started, start) = mpsc::channel();
             let (waits, waiting) = mpsc::channel();
@@ -116,6 +123,7 @@ mod on_device {
                         vk::PrimitiveTopology::LINE_LIST,
                         Raster::default(),
                         false,
+                        true,
                     );
                     WAITING.set(None);
                     made
@@ -141,7 +149,7 @@ mod on_device {
                     after.pipelines_created - before.pipelines_created,
                     after.first_use_line_waits - before.first_use_line_waits,
                 ),
-                (1, 2),
+                (forms, 2),
                 "{name}: pipelines made, first-use line waits (the make's and the wait's)"
             );
         });

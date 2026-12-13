@@ -36,7 +36,7 @@ use crate::empty_command_buffers::{
 use crate::event_orders::Status;
 use crate::transcript::{Negative, Value};
 use ash::vk;
-use metal2vulkan::device::{ApiVersion, DeviceDescription};
+use metal2vulkan::device::{ApiVersion, DeviceDescription, VkFeature};
 use metal2vulkan::metal::PixelFormat;
 use metal2vulkan_runtime as rt;
 use std::cell::RefCell;
@@ -114,7 +114,7 @@ impl RtDevice {
         candidates.sort_by_key(|(rank, _)| *rank);
         let mut refused = Vec::new();
         for (_, physical) in candidates {
-            let venue = venue(&instance, &physical);
+            let named = venue(&instance, &physical, runtime_form(true, false, true));
             // SAFETY: the physical device is the instance's, which the runtime made at its
             // floor's version.
             let offered = unsafe {
@@ -124,9 +124,24 @@ impl RtDevice {
                     ApiVersion::from_packed(rt::floor::VERSION),
                 )
             }
-            .map_err(|error| format!("{}: {error}", venue.device))?;
+            .map_err(|error| format!("{}: {error}", named.device))?;
             match rt::Device::new(&physical, rt::DeviceOptions::default()) {
                 Ok(device) => {
+                    let looped = (device.translator().profile().enabled().features)
+                        .contains(&VkFeature::AttachmentFeedbackLoopLayout);
+                    let enabled: Vec<&std::ffi::CStr> = device
+                        .extensions()
+                        .iter()
+                        .map(|name| name.as_c_str())
+                        .collect();
+                    let modifiers = enabled.contains(&ash::ext::image_drm_format_modifier::NAME);
+                    let dma_bufs = dma_buf_surfaces(cfg!(unix), &enabled, || {
+                        // SAFETY: the physical device is the instance's, which is live for the
+                        // call, and the device made from it enabled the handle's extensions.
+                        unsafe { exports_dma_bufs(raw, physical.raw()) }
+                    });
+                    let form = runtime_form(looped, dma_bufs, modifiers);
+                    let venue = venue(&instance, &physical, form);
                     for class in [rt::IndexClass::Texture, rt::IndexClass::Sampler] {
                         let range = class.range();
                         (device.grant_indices(class, range.start, range.end - range.start))
@@ -139,7 +154,7 @@ impl RtDevice {
                         offered,
                     });
                 }
-                Err(why) => refused.push(format!("{}: {why}", venue.device)),
+                Err(why) => refused.push(format!("{}: {why}", named.device)),
             }
         }
         Err(format!(
@@ -282,10 +297,75 @@ impl Indices {
     }
 }
 
-/// The venue of `physical`, a device of `instance`: its name, the runtime and the driver, and the
-/// API version as Vulkan reports them, and the host's vector instruction set for a CPU
-/// implementation.
-fn venue(instance: &rt::Instance, physical: &rt::PhysicalDevice) -> Venue {
+/// Whether a device's surfaces are dma-bufs, decided as the runtime decides where it makes a
+/// dma-buf surface (`Device::new_exported_surface` makes one only where the device exports
+/// `ExportHandle::DmaBuf`): a Unix host, the handle's extensions `VK_KHR_external_memory_fd` and
+/// `VK_EXT_external_memory_dma_buf` enabled, and the device's buffers of the floor's usage
+/// exportable as one (`exportable`, asked only where the rest holds). On macOS no driver enables
+/// `VK_EXT_external_memory_dma_buf`, and Windows is no Unix host, so neither has dma-buf surfaces.
+pub(crate) fn dma_buf_surfaces(
+    unix: bool,
+    enabled: &[&std::ffi::CStr],
+    exportable: impl FnOnce() -> bool,
+) -> bool {
+    let extensions = [
+        ash::khr::external_memory_fd::NAME,
+        ash::ext::external_memory_dma_buf::NAME,
+    ];
+    unix && extensions.iter().all(|name| enabled.contains(name)) && exportable()
+}
+
+/// Whether `physical`'s buffers of the floor's usage (`rt::floor::BUFFER_USAGE`) export as a
+/// dma-buf (`vkGetPhysicalDeviceExternalBufferProperties`), the runtime's query of the same.
+///
+/// # Safety
+///
+/// `physical` is `instance`'s, and `VK_EXT_external_memory_dma_buf` is among its extensions.
+unsafe fn exports_dma_bufs(instance: &ash::Instance, physical: vk::PhysicalDevice) -> bool {
+    let info = vk::PhysicalDeviceExternalBufferInfo::default()
+        .usage(rt::floor::BUFFER_USAGE)
+        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+    let mut properties = vk::ExternalBufferProperties::default();
+    // SAFETY: the caller's.
+    unsafe {
+        instance.get_physical_device_external_buffer_properties(physical, &info, &mut properties)
+    };
+    (properties.external_memory_properties)
+        .external_memory_features
+        .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+}
+
+/// The runtime's form on a device, as a venue's description names it before the driver: on a
+/// device whose creation did not enable the attachment feedback loop (the translator profile's
+/// enabled features lack it), the runtime reads attachments through copies and renders every pass
+/// through render pass objects, and a case whose translation needs the loop lacks the feature
+/// there, so the venue says so; on a device whose surfaces are dma-bufs (`dma_bufs`,
+/// [`dma_buf_surfaces`]) and whose creation did not enable `VK_EXT_image_drm_format_modifier`
+/// (`modifiers`), a dma-buf surface takes the copy form for the missing modifier
+/// (`SurfaceCopy::NoModifier`), whose planes the CPU does not reach, so the venue says that too.
+/// A device whose surfaces are no dma-bufs (macOS's, Windows') has no such form, and its venue
+/// names no modifier. Each absence is a phrase of its own, joined by "and", so a ledger row can
+/// name either. A ledger row of an answer only the loop gives names
+/// `metal2vulkan-runtime on <driver>`, which covers the device with the loop (and format
+/// modifiers, where its surfaces are dma-bufs) and not the same device without either.
+pub(crate) fn runtime_form(looped: bool, dma_bufs: bool, modifiers: bool) -> String {
+    let lacks: Vec<&str> = [
+        (!looped, "without the attachment feedback loop"),
+        (dma_bufs && !modifiers, "without format modifiers"),
+    ]
+    .into_iter()
+    .filter_map(|(lacks, phrase)| lacks.then_some(phrase))
+    .collect();
+    match lacks.is_empty() {
+        true => "metal2vulkan-runtime".to_owned(),
+        false => format!("metal2vulkan-runtime {}", lacks.join(" and ")),
+    }
+}
+
+/// The venue of `physical`, a device of `instance`: its name, the runtime's form there (`form`,
+/// [`runtime_form`]) and the driver, and the API version as Vulkan reports them, and the host's
+/// vector instruction set for a CPU implementation.
+fn venue(instance: &rt::Instance, physical: &rt::PhysicalDevice, form: String) -> Venue {
     let (_, raw) = instance.raw();
     let mut driver = vk::PhysicalDeviceDriverProperties::default();
     let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
@@ -303,7 +383,8 @@ fn venue(instance: &rt::Instance, physical: &rt::PhysicalDevice) -> Venue {
     Venue {
         device: text(&properties.device_name),
         driver: format!(
-            "metal2vulkan-runtime on {} {}",
+            "{} on {} {}",
+            form,
             text(&driver.driver_name),
             text(&driver.driver_info)
         ),

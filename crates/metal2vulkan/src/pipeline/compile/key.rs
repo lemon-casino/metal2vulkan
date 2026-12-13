@@ -440,6 +440,17 @@ pub fn function_key(
         h.bytes(b"word-bound-buffers")
             .bytes(format!("{:?}", inputs.word_bound_buffers).as_bytes());
     }
+    // Appended only when set, as `signed_color_attachments`: a function lowered with every bound
+    // buffer a storage buffer keeps its key.
+    if inputs.uniform_constant_buffers {
+        h.bytes(b"uniform-constant-buffers");
+    }
+    // Appended only when set, as `signed_color_attachments`: a kernel whose constant buffers its
+    // uniform views hold keeps its key.
+    if !inputs.storage_constant_buffers.is_empty() {
+        h.bytes(b"storage-constant-buffers")
+            .bytes(format!("{:?}", inputs.storage_constant_buffers).as_bytes());
+    }
     // Appended only when set, as `signed_color_attachments`: a fragment function whose fetched
     // attachments are no 2D arrays keeps its key.
     if !inputs.arrayed_fetches.is_empty() {
@@ -470,6 +481,15 @@ pub fn function_key(
     // Appended only when set.
     if inputs.two_plane_handles {
         h.bytes(b"two-plane-handles");
+    }
+    // Appended only when set, as `signed_color_attachments`: a fragment function whose render pass
+    // takes no input attachment keeps its key.
+    if !inputs.input_attachments.is_empty() {
+        h.bytes(b"input-attachments")
+            .bytes(format!("{:?}", inputs.input_attachments).as_bytes());
+    }
+    if inputs.tile_image_attachments {
+        h.bytes(b"tile-image-attachments");
     }
     // Appended only when present, so a stage that links nothing keeps its key: the tag's length
     // prefix keeps the encoding unambiguous.

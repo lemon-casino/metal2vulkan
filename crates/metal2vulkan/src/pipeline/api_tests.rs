@@ -34,6 +34,8 @@ fn stage_module_bytes_are_little_endian_words() {
         strategies: StrategyCensus::default(),
         rounded_colors: Vec::new(),
         own_pixel_textures: Vec::new(),
+        in_place_colors: Vec::new(),
+        in_place_textures: Vec::new(),
         private_bytes: 0,
         stats: ModuleStats::default(),
     };
@@ -118,6 +120,8 @@ mod serde_round_trips {
             private_list: true,
             region_viewports: true,
             depth_range_fold: true,
+            input_attachments: true,
+            tile_image_attachments: true,
         });
         round_trip(&SpecializationKey {
             data: vec![1, 0, 0, 0],
@@ -275,11 +279,15 @@ mod serde_round_trips {
             depth_range_fold: true,
             push_base: 24,
             word_bound_buffers: BTreeSet::from([slot(Stage::Kernel, SlotClass::Buffer, 2)]),
+            uniform_constant_buffers: true,
+            storage_constant_buffers: BTreeSet::from([slot(Stage::Kernel, SlotClass::Buffer, 3)]),
             arrayed_fetches: BTreeSet::from([1]),
             chroma_pairs: BTreeSet::from([slot(Stage::Fragment, SlotClass::Texture, 2)]),
             chroma_handles: true,
             two_plane_slots: BTreeSet::from([slot(Stage::Fragment, SlotClass::Texture, 3)]),
             two_plane_handles: true,
+            input_attachments: BTreeMap::from([(0, SampledType::Float), (2, SampledType::Uint)]),
+            tile_image_attachments: true,
         });
     }
 
@@ -446,6 +454,7 @@ mod serde_round_trips {
             reads_unbound_resources: true,
             writes_unbound_resources: false,
             unbound_storage_textures: false,
+            reaches_unbound_handles: false,
             writes_memory: true,
             numbered_samplers: vec![
                 (
@@ -494,6 +503,21 @@ mod serde_round_trips {
         round_trip(&census);
         round_trip(&PrecisionNote::GradFromBias);
         round_trip(&Reconvergence::ImplementationDefined);
+    }
+
+    /// An interface that does not state whether its functions reach a resource beyond their bound
+    /// slots reaches beyond them: the field reads `true` where it is missing, for a pipeline's
+    /// interface and a function's.
+    #[test]
+    fn an_interface_without_its_reach_fact_reaches_beyond_its_slots() {
+        let mut stated = serde_json::to_value(PipelineInterface::default()).expect("serializes");
+        let fields = stated.as_object_mut().expect("an object");
+        assert_eq!(
+            fields.remove("reaches_unbound_handles"),
+            Some(serde_json::Value::Bool(false))
+        );
+        let read: PipelineInterface = serde_json::from_value(stated).expect("deserializes");
+        assert!(read.reaches_unbound_handles);
     }
 
     /// Slot-keyed maps are pair sequences; a repeated key is rejected so the encoding stays

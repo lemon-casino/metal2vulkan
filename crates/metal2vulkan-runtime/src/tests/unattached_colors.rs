@@ -24,7 +24,10 @@
 mod on_device {
     use crate::render::FOR_PASS;
     use crate::tests::command::on_device::each_device;
-    use crate::tests::draw::on_device::{floats, library, read, run, state, target, Buffers, SIDE};
+    use crate::tests::draw::on_device::{
+        floats, forms, library, read, run, state, target, Buffers, SIDE,
+    };
+    use crate::tests::labels::Label;
     use crate::{
         ColorAttachmentDescriptor, DrawKind, Error, FunctionDescriptor, Gap, Library, LoadAction,
         PixelFormat, PrimitiveType, RenderPassDescriptor, RenderPipelineDescriptor, ScissorRect,
@@ -106,7 +109,7 @@ mod on_device {
             Some(PixelFormat::RGBA8Unorm),
         ];
         let between = descriptor(&groups, ("cg_cover", "cg_five"), &three, 1);
-        each_device("unattached_colors", |name, _, device| {
+        each_device(Label::UnattachedColors, |name, _, device| {
             let state = state(name, &device, &lacking);
             let between = self::state(name, &device, &between);
             let mut buffers = Buffers::new(&device);
@@ -196,7 +199,7 @@ mod on_device {
             }
             assert_eq!(
                 each,
-                vec![(1, true, 1, 1, 1, true), (1, false, 0, 0, 0, false)],
+                vec![(1, true, forms(&device), 1, 1, true), (1, false, 0, 0, 0, false)],
                 "{name}: each lacking pass: states without colours asked for, whether it lowered a \
                  function, pipelines made, first-use waits, makes at encode, whether they took time"
             );

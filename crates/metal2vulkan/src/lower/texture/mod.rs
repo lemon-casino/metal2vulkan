@@ -15,10 +15,15 @@
 //! reads that element whatever its numeric type (a query accesses no texel). An operation indexes
 //! that array with the handle, `NonUniform`, and behaves as the static null arm for the null handle
 //! (element 0, also every missed id): a read or query is 0, a write is dropped, `is_null` is
-//! `handle == 0`. The arrays need descriptor indexing (`runtimeDescriptorArray`,
-//! `descriptorBindingPartiallyBound`, the class's non-uniform indexing and update-after-bind
-//! features), and a storage class formatless access; without them the group is
-//! `Unsupported{ArgumentBufferTextures}` naming what is missing. A depth texture is read through
+//! `handle == 0`. A texture atomic there changes nothing (Vulkan discards an atomic on a null
+//! descriptor); where it is guarded it answers 0, the null element's size being 0, and where the
+//! device's robustness takes it unguarded its answer is the device's, which Vulkan does not state
+//! and Metal leaves undefined for a null texture. The arrays need descriptor indexing
+//! (`runtimeDescriptorArray`, `descriptorBindingPartiallyBound`, the class's non-uniform indexing
+//! and update-after-bind features), and a storage class formatless access (also one a texture
+//! atomic updates, whose reads and writes stay on its formatless class); without them the group is
+//! `Unsupported{ArgumentBufferTextures}` naming what is missing, its cause `HeapFeatures`. A depth
+//! texture is read through
 //! the float class of its shape, declared without `Depth`, and one compared anywhere through the
 //! depth-comparison class of its shape, declared `Depth`. A heap texture is sampled through a
 //! separate heap sampler (`lower::sampler`); a sampled cube group is a cube class when it is only
@@ -110,7 +115,49 @@
 //! function observes it). `get_num_mip_levels` of a storage texture is the pushed count, 0 for a
 //! neutral; of a 1D texture or 1D texture array, sampled or storage, always 0 (Metal has no
 //! mipmapped 1D textures). Heap storage images take only the constant 0, and a texture atomic on a
-//! slot with level views is not implemented.
+//! slot with level views is not implemented. A `read_write` heap element's level count is the level
+//! count of the sampled view at the same element of the set-1 sampled array (`HeapPlan::levels`):
+//! the group declares that sampled class beside its storage class (a query of a storage image
+//! needs a sampled one, VUID-StandaloneSpirv-OpImageQuerySizeLod-04659). That is a texture made for
+//! shader reads, as Metal requires of `read_write` (Apple's `MTLTextureUsage.shaderWrite`
+//! documentation: a read-write texture also accessed with `read()` sets `shaderRead`); a `write`
+//! member's level count stays refused. A heap texture atomic goes through the `R32ui` / `R32i`
+//! class of the group's shape. The group's reads and writes stay on its formatless class (the
+//! descriptor holds the member's own view, which only a formatless access reads in its format), and
+//! the group is `Unsupported{ArgumentBufferTextures}` (`HeapFeatures`) where the device lacks a
+//! feature they need.
+//!
+//! Why the two classes are safe over one descriptor (Vulkan 1.4.366):
+//!
+//! - They are two variables of one binding. Every storage-image class is a variable of set 1's one
+//!   storage-image binding, and every storage texel-buffer class of its one storage texel-buffer
+//!   binding (`pipeline::link`'s identity set), as variables of one set and binding may be
+//!   ("DescriptorSet and Binding Assignment").
+//! - Each element holds its texture's own view: the consumer writes element `i` once, with the
+//!   storage view of the texture at index `i` in that texture's own format, so a group member of
+//!   another format (an `RGBA8Uint` texture beside the atomic's `R32Uint` one) is, through the
+//!   `R32ui` variable, a view of `R8G8B8A8_UINT`.
+//! - Vulkan ties an `OpTypeImage`'s Image Format to the view only at the access. Neither the
+//!   descriptor write (`VkWriteDescriptorSet`, whose valid usage names no format of the shader's)
+//!   nor static use binds it: the descriptor validity a dispatch asks of what it accesses
+//!   (`VUID-vkCmdDispatch-None-08114`) is of its descriptor type, and the valid usage that ties
+//!   the format to the descriptor at `OpLoad` and at `OpImageTexelPointer`
+//!   (`VUID-RuntimeSpirv-Result-11343`, `VUID-RuntimeSpirv-Image-11380`) is for variables
+//!   decorated `ResourceHeapEXT`, which no module declares. The rule is a texel input
+//!   validation of the accessing instruction ("Instruction/Format/Sampler/Image View Validation":
+//!   "The SPIR-V Image Format is not compatible with the image view's or buffer view's format"
+//!   makes the texel poison), and the atomic needs its view's format to have the atomic feature
+//!   (`VUID-vkCmdDispatch-None-02691`, `-07888`), which the `R32` format query grants
+//!   (`slot::declare_heap`).
+//! - The module reaches the `R32` variable only for the atomic's own texture, which Metal requires
+//!   to be `R32Uint` or `R32Sint`: its `OpImageTexelPointer`, and the guard's or compare-exchange's
+//!   size query (`atomic::emit`); and, in a group with atomics and queries but no read or write,
+//!   whose class is the `R32` one, for size queries, which access no texel. A read or write of a
+//!   member never goes through it.
+//!
+//! The two variables index one array, so their accesses count together where the device decides
+//! `Volatile` (`slot::finish`): a read through the formatless variable may meet the atomic's
+//! out-of-bounds store through the `R32` one.
 //!
 //! Under the identity domains the level views are no array of the slot's own: they are a run of
 //! the set-1 storage array, each element a single-level view of the bound texture's level, in
@@ -146,10 +193,11 @@
 //! `{T, i8}` value exposed, is refused.
 //!
 //! **Atomics** (`atomic`). `atomic_fetch_max` is `OpAtomic{U,S}Max` on the texel pointer of an
-//! `R32ui` / `R32i` storage image; only lane 0 of its result may be read.
+//! `R32ui` / `R32i` storage image: a slot's, or a heap group's R32 class element
+//! (`slot::declare_heap`); only lane 0 of its result may be read.
 //!
-//! Not lowered yet (`Unsupported{Lowering(Texture), NotImplemented}`): reads, writes, and level
-//! counts of a heap storage image at a level other than the constant 0, and read offsets.
+//! Not lowered yet (`Unsupported{Lowering(Texture), NotImplemented}`): reads and writes of a heap
+//! storage image at a level other than the constant 0, and read offsets.
 
 mod alpha;
 mod atomic;
@@ -811,6 +859,12 @@ impl TextureStrategy {
 pub struct TexturePlan {
     /// Every texture slot the function uses, by slot index.
     pub slots: BTreeMap<u32, SlotPlan>,
+    /// The texture slots a fragment function reads only at the fragment's own pixel that it
+    /// reads in place where its resource ID's low word says so (`LoweringInputs::input_attachments`,
+    /// `fragment::input`), by slot index: the colors whose input attachments the word may name,
+    /// those of the slot's numeric class. Set before emission, from the own-pixel proof of the
+    /// module emitted without it (`pipeline::compile::stage_bound`).
+    pub in_place: BTreeMap<u32, Vec<u32>>,
     /// Texture calls whose `{T, i8}` status word is observed, by how (`status::observed`):
     /// computed on the first query while selecting.
     pub status_read: Option<BTreeMap<InstId, StatusUse>>,
@@ -869,6 +923,9 @@ pub struct Declared {
     pub planes: Option<GlobalId>,
     /// The arrays and routines of the texture buffers held as words (`words`).
     pub words: words::WordsDecl,
+    /// The input attachment of each color the function reads in place, by color
+    /// (`FragmentPlan::inputs`, `fragment::input`).
+    pub inputs: BTreeMap<u32, GlobalId>,
 }
 
 /// Declare the set-1 heap arrays the plan's texture slots, sampled classes, fetched colour
@@ -919,6 +976,12 @@ pub fn declare(
             e.insert(heap_array(mb, plan.stage, i.class, i.image)?);
         }
     }
+    // And each color's input attachment the function reads in place (`fragment::input`), of a
+    // multisampled pipeline's samples where it reads its colors at its sample.
+    let inputs = &plan.families.fragment.inputs;
+    let multisampled = plan.families.fragment.fetch_sample.is_some();
+    let tile_image = plan.families.fragment.tile_image_inputs;
+    d.inputs = crate::lower::fragment::input::declare(mb, inputs, multisampled, tile_image)?;
     // And each class a fetched color attachment is read through (`fragment::color`'s
     // `PushField::FetchedColor`).
     for &class in plan.families.fragment.texture_fetches.values() {
@@ -931,14 +994,26 @@ pub fn declare(
         let (Some(class), Some(decl)) = (h.class, h.decl) else {
             continue;
         };
-        if d.heap.contains_key(&class) {
+        // And the `R32` class a group's texture atomic goes through.
+        for (class, decl) in std::iter::once((class, decl)).chain(h.atomic) {
+            if d.heap.contains_key(&class) {
+                continue;
+            }
+            let g = heap_array(mb, plan.stage, class, decl)?;
+            if h.volatile && volatile_decorated(plan) {
+                mb.volatile(g)?;
+            }
+            d.heap.insert(class, g);
+        }
+    }
+    // And the sampled class of each storage group whose level count is queried.
+    for h in plan.families.texture.heap.values() {
+        let Some((class, decl)) = h.levels else {
             continue;
+        };
+        if let std::collections::btree_map::Entry::Vacant(e) = d.heap.entry(class) {
+            e.insert(heap_array(mb, plan.stage, class, decl)?);
         }
-        let g = heap_array(mb, plan.stage, class, decl)?;
-        if h.volatile && volatile_decorated(plan) {
-            mb.volatile(g)?;
-        }
-        d.heap.insert(class, g);
     }
     // The texture buffers held as words: the unsigned integer texel-buffer arrays and the
     // routines. Their storage accesses take the function's coherence, and are volatile where a
@@ -1731,6 +1806,18 @@ fn image_access(cx: &SelectCx<'_>, image: ImageRef) -> Result<(bool, bool), Erro
     }
 }
 
+/// Whether `image` is a heap element of a group some member of which is declared `write` alone.
+fn heap_write_only(cx: &SelectCx<'_>, image: ImageRef) -> bool {
+    let ImageRef::Heap { group, .. } = image else {
+        return false;
+    };
+    cx.families
+        .texture
+        .heap_groups
+        .as_ref()
+        .is_some_and(|g| g.write_only(group))
+}
+
 /// Mark a use of `image`.
 fn mark(cx: &mut SelectCx<'_>, image: ImageRef, f: impl FnOnce(&mut slot::Uses)) {
     let t = &mut cx.families.texture;
@@ -2306,9 +2393,14 @@ fn select_query(
         // array always returns 0 (MSL 4.1, their member functions), sampled or not.
         Query::NumMipLevels if shape.dim == ImageDim::D1 => QueryKind::NoLevels,
         // A storage image's level count is not queryable (VUID-StandaloneSpirv-
-        // OpImageQuerySizeLod-04659): the binder pushes the bound texture's. A heap element has no
-        // slot to push it for.
-        Query::NumMipLevels if storage && image.heap() => return Err(refuse()),
+        // OpImageQuerySizeLod-04659), and a heap element has no slot to push it for: a
+        // `read_write` heap element's count is the sampled view's at the same element
+        // (`HeapPlan::levels`), which the runtime keeps for every texture made for shader reads,
+        // as Metal requires of `read_write` (Apple's `MTLTextureUsage.shaderWrite` documentation).
+        // A `write` member's texture need not have a sampled view, so its count stays refused.
+        Query::NumMipLevels if storage && image.heap() && heap_write_only(cx, image) => {
+            return Err(refuse())
+        }
         Query::NumMipLevels if storage => {
             mark(cx, image, |u| u.levels = true);
             QueryKind::Levels
@@ -2337,6 +2429,8 @@ fn select_query(
             level_zero(cx, ops)?;
             None
         }
+        // No other query reads a level. An array-size query's, which its alternate form states,
+        // would not change the answer: the array length is the same at every level.
         _ => None,
     };
     let volume = shape.dim == ImageDim::D3

@@ -130,15 +130,18 @@ pub use interface::{
 pub use layout::{
     BindingSource, DescriptorBinding, DescriptorSetLayout, PipelineLayout, PushConstantRange,
 };
-pub use link::{heap_sampler_capacity, heap_unused_while_pending, SECOND_PLANE_SET};
+pub use link::{
+    heap_sampler_capacity, heap_unused_while_pending, in_place_word, INPUT_ATTACHMENT_SET,
+    IN_PLACE, IN_PLACE_COLORS, IN_PLACE_COLOR_SHIFT, SECOND_PLANE_SET,
+};
 pub use lower_inputs::{
     AliasView, AmplificationDraws, ChannelWrite, ExtendedRangeColor, ExtendedUnormBlend,
     ExtendedUnormColor, FactorLane, KernelVariant, LoweringInputs, StorageImageChoice,
     StorageImageClass, VertexFetch, VertexFetchProjection,
 };
 pub use own::{
-    own_draw, own_kernel, ExecutionCounts, OwnDrawModules, OwnKernel, SampleAspect, SampleBytes,
-    SampleWrite,
+    own_draw, own_kernel, own_ycbcr_draw, ExecutionCounts, OwnDrawModules, OwnKernel, SampleAspect,
+    SampleBytes, SampleWrite, YCbCrDraw,
 };
 pub use table::FunctionHandle;
 // The vocabulary the pipeline surface reaches: render-pipeline keys, runtime facts and their

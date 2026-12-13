@@ -35,11 +35,12 @@
 //! test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
-mod on_device {
+pub(crate) mod on_device {
     use crate::tests::command::on_device::{each_device, finished};
     use crate::tests::draw::on_device::{
         descriptor, examples, floats, library, pass, read, run, state, target, Buffers, SIDE,
     };
+    use crate::tests::labels::Label;
     use crate::tests::no_constexpr_samplers;
     use crate::{
         BufferLayout, ComputePipelineDescriptor, Device, DispatchType, Error, FunctionDescriptor,
@@ -50,9 +51,9 @@ mod on_device {
     use metal2vulkan_devtools::{engine_dir, fixtures_dir};
 
     /// Every texel of a source.
-    const TEXEL: [u8; 4] = [64, 128, 192, 255];
+    pub(crate) const TEXEL: [u8; 4] = [64, 128, 192, 255];
     /// Every byte a write's destination and an output hold before the work.
-    const FILL: u8 = 0xee;
+    pub(crate) const FILL: u8 = 0xee;
 
     /// What a dispatch or a draw answered: `None` where it ran, the refusal where it refused.
     fn answer(result: Result<(), Error>) -> Option<Refusal> {
@@ -74,7 +75,7 @@ mod on_device {
 
     /// A Shared 2D `RGBA8Unorm` texture `side` texels a side, of `usage`, at `index`, each texel
     /// `texel`.
-    fn texture(
+    pub(crate) fn texture(
         device: &Device,
         side: u32,
         usage: TextureUsage,
@@ -106,7 +107,7 @@ mod on_device {
     }
 
     /// The texels of `texture`'s first level, `side` texels a side.
-    fn texels(texture: &Texture, side: u32) -> Vec<u8> {
+    pub(crate) fn texels(texture: &Texture, side: u32) -> Vec<u8> {
         let row = 4 * side as usize;
         let mut bytes = vec![0; row * side as usize];
         let whole = Region {
@@ -133,7 +134,7 @@ mod on_device {
     }
 
     /// A kernel of `library`'s function `name`.
-    fn kernel(library: &crate::Library, name: &str) -> ComputePipelineDescriptor {
+    pub(crate) fn kernel(library: &crate::Library, name: &str) -> ComputePipelineDescriptor {
         let function = library.function(name).expect("the kernel");
         ComputePipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(function)))
     }
@@ -152,7 +153,7 @@ mod on_device {
         let sample_down = kernel(&workloads, "sample_down");
         let depth_read = kernel(&depths, "depth_fill_read");
         let first_texel = descriptor(&examples, "first_texel_fragment", PixelFormat::RGBA8Unorm);
-        each_device("slot_usage", |name, _, device| {
+        each_device(Label::SlotUsage, |name, _, device| {
             let _textures = (device.grant_indices(IndexClass::Texture, 1, 16))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let _samplers = (device.grant_indices(IndexClass::Sampler, 1, 1))

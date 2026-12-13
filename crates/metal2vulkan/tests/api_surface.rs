@@ -195,6 +195,7 @@ surface! {
         enum LowerFamily N;
         enum Cause N;
         enum AccessCause N;
+        enum ArithCause N;
         enum TessellationCause N;
         enum ImageblockCause N;
         enum PartialThreadgroupsCause N;
@@ -202,6 +203,7 @@ surface! {
         enum FormatCause N;
         enum StageIoCause N;
         enum VaryingCause N;
+        enum ArgumentBufferCause N;
         enum PrivateRenderField N;
         enum RuntimeInput N;
         enum DescriptorError N;
@@ -234,6 +236,7 @@ surface! {
         struct DeviceProfile O;
         const KERNEL_BUFFER_BINDINGS;
         const IDENTITY_BUFFER_BYTES;
+        const CONSTANT_COPY_ALIGNMENT;
         struct SpirvValidation N;
         struct EnabledCaps N;
         struct FragmentCaps N;
@@ -309,6 +312,11 @@ surface! {
         fn heap_sampler_capacity;
         fn heap_unused_while_pending;
         const SECOND_PLANE_SET;
+        const INPUT_ATTACHMENT_SET;
+        const IN_PLACE_COLORS;
+        const IN_PLACE;
+        const IN_PLACE_COLOR_SHIFT;
+        fn in_place_word;
         fn arena_bytes;
         fn region_bytes;
         fn nonuniform_region_bytes;
@@ -324,10 +332,12 @@ surface! {
         struct ExecutionCounts E;
         enum OwnKernel N;
         fn own_draw;
+        fn own_ycbcr_draw;
         struct OwnDrawModules N;
         enum SampleAspect E;
         struct SampleBytes E;
         enum SampleWrite E;
+        enum YCbCrDraw E;
         struct ComputePipeline N;
         struct ComputePipelineMetalInfo N;
         struct CompileReport N;

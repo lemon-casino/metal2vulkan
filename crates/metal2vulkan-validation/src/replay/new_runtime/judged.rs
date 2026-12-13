@@ -1,8 +1,9 @@
 //! The matrix's judged metrics of a play on the runtime (`docs/REPLAY-STREAM.md`, section 10):
-//! counts two plays of one stream at one commit on one card give alike, summed over the whole
-//! play as the runtime executed it, each an `M2V-MATRIX metric` record that the matrix holds equal
-//! to its base's (`docs/VALIDATION.md`, "Records and rules"). A play that did not finish its range
-//! gives none, so the base's records it lacks fail it. And the matrix's gauge records of a play:
+//! counts summed over the whole play as the runtime executed it, each an `M2V-MATRIX metric`
+//! record that the matrix holds equal to its base's, but for the two that follow the grouping of
+//! command buffers into submissions, which depends on completions, and which it holds within a
+//! band of its base's (`docs/VALIDATION.md`, "Records and rules"). A play that did not finish its
+//! range gives none, so the base's records it lacks fail it. And the matrix's gauge records of a play:
 //! the runtime's live objects of each kind the program makes one at a time past the play's own, at
 //! the ends of frames 100 and 200, which the matrix holds equal.
 
@@ -24,8 +25,7 @@ use std::path::Path;
 /// `render_contents`, `attachment_views`, `descriptor_slots`, `device_samplers`,
 /// `lod_clamp_variants`, `level_elements`, `stage_entries`, `command_buffers`, `timestamp_pools`,
 /// `occlusion_pools`, `buffer_set_pools`, `second_plane_sets`, `shadows`, `resolve_images`,
-/// `plane_stand_ins`,
-/// `textures_copied_over`, `imports`, `exports`, `surface_imports`, `surface_buffers`,
+/// `plane_stand_ins`, `render_passes`, `framebuffers`, `input_set_pools`, `textures_copied_over`, `imports`, `exports`, `surface_imports`, `surface_buffers`,
 /// `indirect_command_buffers`): a play holds none flat, and the harness's loops hold those its
 /// workloads reach. Nor are the byte and age gauges here, which follow the program's bytes and the
 /// pool's idle clock. The matrix holds every kind at zero at the device's drop.
@@ -36,17 +36,45 @@ pub const HELD: [(&str, &str); 4] = [
     ("events", "events_held"),
 ];
 
-/// Each judged metric: its name, the executed counters it adds and the one it takes away. A new
-/// texture is zeroed by a clear, and the barriers leave out the one after an upload's clears
-/// (`texture_clear_barriers`).
-const JUDGED: [(&str, &[&str], Option<&str>); 7] = [
-    ("submissions", &["submissions"], None),
-    ("passes", &["passes"], None),
-    ("barriers", &["barriers"], Some("texture_clear_barriers")),
-    ("bytes_copied", &["bytes_copied"], None),
-    ("pipelines_created", &["pipelines_created"], None),
-    ("new_textures_zeroed", &["texture_clears"], None),
-    ("new_texture_zeroed_bytes", &["texture_clear_bytes"], None),
+/// Each judged metric: its name, the executed counters it adds and those it takes away. A new
+/// texture is zeroed by a clear. The barriers go in two: those recorded at the program's calls
+/// (`encode_barriers`), all but the one after an upload's clears (`texture_clear_barriers`) and
+/// the submit thread's (`submit_barriers`), and the submit thread's, which follow the grouping
+/// of command buffers into submissions as `submissions` does. The renderings a render encoder
+/// ends and begins again, those it begins none of, and the work the values already held would
+/// spare (`renderings_before_first_draw` and the rest), are counts of what the runtime recorded,
+/// as the passes and barriers are.
+const JUDGED: [(&str, &[&str], &[&str]); 14] = [
+    ("submissions", &["submissions"], &[]),
+    ("passes", &["passes"], &[]),
+    (
+        "encode_barriers",
+        &["barriers"],
+        &["texture_clear_barriers", "submit_barriers"],
+    ),
+    ("submit_barriers", &["submit_barriers"], &[]),
+    ("bytes_copied", &["bytes_copied"], &[]),
+    ("pipelines_created", &["pipelines_created"], &[]),
+    ("new_textures_zeroed", &["texture_clears"], &[]),
+    ("new_texture_zeroed_bytes", &["texture_clear_bytes"], &[]),
+    ("rendering_interrupts", &["rendering_interrupts"], &[]),
+    (
+        "renderings_before_first_draw",
+        &["renderings_before_first_draw"],
+        &[],
+    ),
+    ("renderings_not_begun", &["renderings_not_begun"], &[]),
+    ("repeated_state_sets", &["repeated_state_sets"], &[]),
+    (
+        "over_copies_before_clears",
+        &["over_copies_before_clears"],
+        &[],
+    ),
+    (
+        "over_copy_bytes_before_clears",
+        &["over_copy_bytes_before_clears"],
+        &[],
+    ),
 ];
 
 /// The judged metrics' records of the play of the stream whose first segment is `first`, with
@@ -76,7 +104,8 @@ pub fn judged_records(
     let count = |name: &str| executed.get(name).copied().unwrap_or(0);
     let records = JUDGED.iter().map(|(name, added, taken)| {
         let added: u64 = added.iter().map(|&counter| count(counter)).sum();
-        let value = added.saturating_sub(taken.map_or(0, count));
+        let taken: u64 = taken.iter().map(|&counter| count(counter)).sum();
+        let value = added.saturating_sub(taken);
         format!("M2V-MATRIX metric replay-rt/{stream}/{range}/{name} {value}")
     });
     records.collect()

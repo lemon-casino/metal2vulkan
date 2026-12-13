@@ -539,17 +539,19 @@ impl ModuleBuilder {
             }
             other => return Err(BuildError::Global(GlobalRule::ResourceClass(other))),
         };
-        // No resource is an input attachment or a combined image sampler: framebuffer fetch reads
-        // a pushed texture, and every texture and sampler is an element of a set-1 array.
+        // No resource is a combined image sampler: every texture and sampler is an element of a
+        // set-1 array. An input attachment is exactly an input attachment binding's
+        // (`ResourceKind::InputAttachment`), which framebuffer fetch reads in place.
+        let subpass = matches!(
+            self.types.get(ty)?,
+            Type::Image(ImageType {
+                dim: Dim::SubpassData,
+                ..
+            })
+        );
         let ok = ok
-            && !matches!(
-                self.types.get(ty)?,
-                Type::SampledImage { .. }
-                    | Type::Image(ImageType {
-                        dim: Dim::SubpassData,
-                        ..
-                    })
-            );
+            && !matches!(self.types.get(ty)?, Type::SampledImage { .. })
+            && subpass == matches!(sym.kind, ResourceKind::InputAttachment(_));
         // An acceleration structure binding is exactly one acceleration structure.
         let accel = matches!(self.types.get(ty)?, Type::AccelerationStructure);
         let ok = ok && accel == matches!(sym.kind, ResourceKind::AccelerationStructure(_));
@@ -559,6 +561,16 @@ impl ModuleBuilder {
         let id = self.add_global(class, ty, None, GlobalKind::Resource(sym))?;
         self.resources.insert(sym, id);
         Ok(id)
+    }
+
+    /// Declare a `TileImageEXT` fragment color attachment variable at `Location(color)`.
+    pub fn tile_image(&mut self, color: u32, ty: TypeId) -> BResult<GlobalId> {
+        self.add_global(
+            StorageClass::TileImageEXT,
+            ty,
+            None,
+            GlobalKind::TileImage { color },
+        )
     }
 
     /// Declare a second view of the declared `StorageBuffer` or `Uniform` binding `sym`: a

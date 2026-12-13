@@ -58,7 +58,7 @@ order, and a lower one never overrides a higher one.
    limit and memory-type queries. Product code holds no vendor, device or driver ID, and no
    runtime policy switch. A test enforces this for `metal2vulkan-runtime`. One form means one form per
    Vulkan capability: where the floor cannot require a feature, that feature's query may choose a
-   second form, for fifteen only: 16-bit floats, storage-image reads without a format, 64-bit
+   second form, for nineteen only: 16-bit floats, storage-image reads without a format, 64-bit
    atomics, 64-bit floats, SIMD groups (the subgroup size range with its stages and operations,
    and maximal reconvergence), unified memory (decided by
    Vulkan's physical device type alone: one copy of a Managed buffer on an integrated or CPU
@@ -67,9 +67,18 @@ order, and a lower one never overrides a higher one.
    elsewhere; and a Shared heap's image texture in its heap on an integrated or CPU device, and
    elsewhere an optimal image of its own in device memory, its heap range left unused, whose
    device memory beside the heap's block is recorded as a known gap), the attachment feedback
-   loop (a device without it, and on every device a Direct3D 11 plane, whose image takes only its
-   texture's bind-flag usage, reads a render target through a counted copy of that target,
-   recorded as a known gap), run-time texel
+   loop (a device without it renders every pass through a render pass object of one subpass, of
+   one of two forms: where each colour attachment the pass attaches below 4 takes the input
+   attachment usage, the subpass takes each as the input attachment of its own index too, in the
+   general layout, with a by-region dependency of the subpass on itself, and a draw reads such a
+   colour at its own pixel in place; else the subpass takes no input attachment; each render
+   pipeline content makes its pipelines against the render pass objects of both forms of its
+   attachments' formats and samples, and a content that reads a colour in place is translated a
+   second time for the second form; the render pass objects' encoding cost, each content's second
+   pipeline and the second translation are recorded as a known gap; such a device, in a pass of
+   the second form or for a read not at the fragment's own pixel, and on every device a
+   Direct3D 11 plane, whose image takes only its texture's bind-flag usage, reads a render target
+   through a counted copy of that target, recorded as a known gap), run-time texel
    offsets (a device with the maintenance8 feature takes a run-time texel offset as the sampling
    or read instruction's own operand; a device without it branches over the offset's values, and
    that branch's compile time is recorded as a known gap), the push window (the device's
@@ -91,7 +100,35 @@ order, and a lower one never overrides a higher one.
    device without them reaches them at their device addresses with each access checked in the
    shader, and that check's cost is recorded as a known gap, as is the check that stays by
    structure on a slot a wide pointer, a typed atomic or the stage-in fetch reaches, on a slot
-   bound below its argument's alignment, and on every render stage), mixed passes over a linear
+   bound below its argument's alignment, and on every render stage), constant buffers (ruled 12-04;
+   a device that binds bound buffers, whose uniform-buffer limits
+   (maxPerStageDescriptorUniformBuffers, maxDescriptorSetUniformBuffers and their update-after-bind
+   twins) each hold 31, whose maxPerStageResources holds 62 and whose
+   maxPerStageUpdateAfterBindResources holds the runtime's set 1 with 62 buffers of set 0, and whose
+   minUniformBufferOffsetAlignment and robustUniformBufferAccessSizeAlignment are each at most 64
+   bytes, binds each constant-space buffer argument of a compute function that the kernel only
+   reads, in units of 32 bits or wider, with no ordered or atomic access, that is not a
+   visible-function table, and whose every access is at a constant offset at or past the
+   argument's address (an argument with an access at an offset that is not a constant, or at a
+   constant offset before its address, keeps its storage buffer, decided from the kernel's IR on
+   every device), as
+   a uniform buffer of set 0 contained by its pipeline's robust buffer access 2, its range starting
+   at the argument's address with no bind offset pushed, and places each setBytes copy at a
+   multiple of 64 bytes with its tail zeroed up to the next multiple of
+   robustUniformBufferAccessSizeAlignment; a dispatch that binds such an argument at an address
+   that is not a multiple of the larger of those two alignments and 16, to a buffer whose range
+   from that address passes maxUniformBufferRange, to a setBytes copy whose length rounded up to
+   that alignment passes it or 64 KiB, or to memory whose length is not a multiple of 64 bytes,
+   runs a variant of its kernel that reads that argument as a storage buffer, made at that
+   dispatch; a kernel the consumer compiled reads every constant-space argument as a storage
+   buffer, and one
+   compiled to read them as uniform buffers is refused at its pipeline's making; a device without
+   them reads its constant-space arguments as the bound-buffers clause reads every buffer argument;
+   that variant's compile at its first such dispatch, and a kernel's slower run where uniform
+   buffers cost the device more than storage buffers, 4.0% in GPU time for one guest compute kernel
+   on an RX 7900 XTX, whose compiled code in the uniform form is the storage form's less four
+   scalar instructions, so its cause lies outside the kernel's code and is not identified, are
+   recorded as a known gap), mixed passes over a linear
    plane (ruled 12-02; a device whose linear tiling offers a plane's format as a colour attachment
    renders a surface plane in place in every pass; a device that offers it only where every
    colour attachment of the pass is linear (the linear-colour-attachment feature) renders a plane
@@ -117,11 +154,52 @@ order, and a lower one never overrides a higher one.
    two-channel 8-bit sRGB format, but offers no colour attachment of it, and renders the word's
    unsigned integer format, renders a single-sample render target of it through a view of its word:
    every single-sample texture of the format whose usage has render target, unknown usage included,
-   is an image of its own format listing the word's, made with mutable format and extended usage,
-   and a pass clears the word to Metal's clear, an 8-bit sRGB format's to the codes of the sRGB
-   transfer in `f64`; a device that renders the format renders it in its own; the two flags' cost
-   on such a texture's sampled reads, unmeasured, and the sRGB clear's codes, which Metal's
-   twelve-bit table may store otherwise, are recorded as a known gap), and Shared memory's host
+   is an image of the word's format listing its own, made with mutable format, whose views of its
+   own format take only the usage that format holds, and a pass clears the word to Metal's clear,
+   an 8-bit sRGB format's to the codes of the sRGB transfer in `f64`; a device that renders the
+   format renders it in its own; the mutable flag's cost on such a texture's sampled reads,
+   unmeasured, and the sRGB clear's codes, which Metal's twelve-bit table may store otherwise, are
+   recorded as a known gap), the quad exchange (ruled 12-09; a device whose compute stage runs the
+   subgroup ballot and shuffle classes, `subgroupSupportedStages` holding compute and
+   `subgroupSupportedOperations` holding `BALLOT` and `SHUFFLE`, stores the four word stores of one
+   block at consecutive words of a kernel's bound buffer whose first word's offset is not a
+   multiple of 16, where the kernel's IR proves it safe (the argument declared unaliased, its
+   address not escaping, the block in no cycle, and no other access of the buffer and no fence or
+   barrier on a path through the block), as one aligned 16-byte store of the unit each lane shares
+   with its subgroup neighbour, the neighbour's words read by a shuffle, and a lane without such a
+   neighbour, one whose neighbour is not active, not at the next 16 bytes or not in range, stores
+   its words by themselves; a device without those classes keeps the four word stores; the ballot,
+   the two shuffles and the tests each such quad adds, 192 of the stage bound's weight among them,
+   are recorded as a known gap, as is the word stores' cost on a device without those classes), clock
+   calibration (ruled 12-10; a device that lists `VK_KHR_calibrated_timestamps` or
+   `VK_EXT_calibrated_timestamps`, the KHR first, whose time domains by that extension's query hold
+   both the device's domain and the host clock's (`floor::TIME_DOMAINS`), places a command
+   buffer's two timestamps on the host clock by one reading of both clocks together, taken as the
+   device starts and again at a completion once 100 ms have passed since the last; a device
+   without it places them by the completion it observed: the round's latest end timestamp at the
+   host time the completion thread saw the round complete, taken again at a completion once 100 ms
+   have passed, so on both forms no end is later than that host time and every span is the
+   timestamps' own; that the second form's times trail the GPU's by up to the completion thread's
+   latency, tightened by each later completion, and may cross by that much where the pairing is
+   taken again or where a later completion is seen sooner after its end, are recorded as a known
+   gap),
+   coherent colour reads (ruled 12-11; a device with the attachment feedback loop that lists
+   `VK_EXT_shader_tile_image` and reports both `shaderTileImageColorReadAccess` and
+   `shaderTileImageCoherentReadAccelerated` enables the extension and that feature, and reads a
+   fragment function's `[[color(n)]]` of a single-plane colour attachment below 4 whose image holds
+   its format, or its alpha in red, at the fragment's own pixel (and sample) through the
+   attachment's tile image (`OpColorAttachmentReadEXT`), coherent, in rasterization order, so a
+   fetching draw neither ends the rendering nor records a barrier, and overlapping fragments of one
+   draw read in primitive order; a device without it reads such a colour through the feedback loop,
+   the rendering ended, one barrier recorded and the rendering begun again before each fetching draw
+   after an earlier draw of the pass, and overlapping fragments of one draw unordered
+   (`PrecisionNote::UnorderedFetchWithinDraw`); that a read through the tile image is undefined in a
+   helper invocation where the device's `shaderTileImageReadFromHelperInvocation` is false, so a
+   derivative of a value computed from it is undefined at a primitive's edge, which every such read
+   notes whatever the device answers (`PrecisionNote::UndefinedFetchInHelpers`), and that no device
+   the tests run on lists the extension, so the form has run on none of them, are recorded as a
+   known gap), and
+   Shared memory's host
    coherence (decided by the host-coherent flag of the memory type
    Shared takes, the first host-visible, host-cached type a buffer can use, a host-coherent one
    first: a device whose type has it makes no flush or invalidate call; on a device whose type is

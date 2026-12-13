@@ -51,8 +51,8 @@ use crate::over::Reached;
 use crate::pixel_format_info::pixel_format_info;
 use crate::record::{memory_barrier, Reach};
 use crate::texture::{
-    copy_unit, place, BytesPlace, CopyUnit, Placed, Region, Rows, StorageMode, Texture,
-    TextureDescriptor, TextureObject,
+    copy_unit, place, BytesPlace, CopyUnit, Placed, Region, Rows, Texture, TextureDescriptor,
+    TextureObject,
 };
 use ash::vk;
 use metal2vulkan::metal::format::{self as formats, FormatEmulation};
@@ -62,16 +62,6 @@ use std::ops::Range;
 use std::sync::Arc;
 
 mod samples;
-
-/// Whether a blit may read or write `texture`: not one of `Memoryless` storage, of which
-/// `MTLResource.h` says "Blit operations are disallowed" and plain Metal fails the command buffer
-/// that holds such a blit ([`Refusal::MemorylessBlit`]).
-fn blittable(texture: &Texture) -> Result<(), Error> {
-    match texture.descriptor().storage_mode {
-        StorageMode::Memoryless => Err(Error::Refused(Refusal::MemorylessBlit)),
-        _ => Ok(()),
-    }
-}
 
 /// No Metal counterpart as a type: the slice, mipmap level and origin a blit names in one
 /// texture, which Metal's calls take as three arguments (`sourceSlice:sourceLevel:sourceOrigin:`).
@@ -140,7 +130,7 @@ pub struct BlitCommandEncoder {
     /// The device: each call borrows it, taking no reference of its own.
     core: Arc<Core>,
     /// What the command buffer records, held while the encoder is open.
-    building: Option<Building>,
+    building: Option<Box<Building>>,
 }
 
 impl CommandBuffer {
@@ -166,7 +156,7 @@ impl BlitCommandEncoder {
 
     /// The device and the recording, borrowed apart.
     fn parts(&mut self) -> (&Arc<Core>, &mut Building) {
-        let building = (self.building.as_mut())
+        let building = (self.building.as_deref_mut())
             .expect("an encoder holds its command buffer's recording until it ends");
         (&self.core, building)
     }
@@ -208,8 +198,12 @@ impl BlitCommandEncoder {
     /// buffer as [`copy_from_buffer`](Self::copy_from_buffer) or
     /// [`copy_from_texture_to_buffer`](Self::copy_from_texture_to_buffer) does.
     ///
-    /// Err: [`Refusal::OtherDevice`] for another device's texture; [`Refusal::MemorylessBlit`]
-    /// where either is a texture of `Memoryless` storage, whatever the size;
+    /// Where either is a texture of `Memoryless` storage, whatever the size, the call records
+    /// nothing and answers `Ok`, and the command buffer fails with
+    /// [`CommandBufferError::InvalidResource`](crate::CommandBufferError::InvalidResource), as
+    /// plain Metal's does.
+    ///
+    /// Err: [`Refusal::OtherDevice`] for another device's texture;
     /// [`Refusal::TextureRegion`] for a level, slice or region outside either texture or off its
     /// format's block grid;
     /// [`Refusal::TextureCopyMismatch`]; [`Gap::TextureCopy`]; [`Gap::OverlappingCopy`], counted,
@@ -235,8 +229,11 @@ impl BlitCommandEncoder {
         if !source.is_of(&self.core) || !destination.is_of(&self.core) {
             return Err(Error::Refused(Refusal::OtherDevice));
         }
-        blittable(source)?;
-        blittable(destination)?;
+        // `MTLResource.h` of memoryless storage: "Blit operations are disallowed".
+        if source.memoryless() || destination.memoryless() {
+            self.building().invalid_resource();
+            return Ok(());
+        }
         // A texture buffer's texels are its buffer's bytes: the copy is one of a buffer's bytes.
         let (source_texels, destination_texels) =
             (source.texel_buffer(), destination.texel_buffer());
@@ -285,9 +282,7 @@ impl BlitCommandEncoder {
         if destination.host_reads() {
             building.wrote_host();
         }
-        if let Some(held) = building.coherence() {
-            held.wrote(destination.shared_range(held.atom));
-        }
+        building.wrote_shared_texture(destination);
         building.overs_after(overs, false);
         let (read, write) = match copy.shared {
             false => (
@@ -484,8 +479,12 @@ impl BlitCommandEncoder {
     /// [`copy_from_buffer_to_buffer`](Self::copy_from_buffer_to_buffer) copies them, refused as
     /// that call refuses bytes that meet.
     ///
+    /// A texture of `Memoryless` storage, whatever the size, records nothing, answers `Ok`, and
+    /// fails the command buffer with
+    /// [`CommandBufferError::InvalidResource`](crate::CommandBufferError::InvalidResource), as
+    /// plain Metal's does.
+    ///
     /// Err: [`Refusal::OtherDevice`] for another device's buffer or texture;
-    /// [`Refusal::MemorylessBlit`] for a texture of `Memoryless` storage, whatever the size;
     /// [`Refusal::TextureRegion`]; [`Refusal::BufferCopyLayout`] for a layout Metal's validation
     /// stops; [`Gap::BufferCopyAlignment`] for one no copy command in the floor addresses;
     /// [`Gap::TextureBytes`]; [`Gap::OverlappingCopy`], counted, for rows of a texture in place
@@ -682,9 +681,7 @@ impl BlitCommandEncoder {
         if destination.is_shared() {
             building.wrote_host();
         }
-        if let Some(held) = building.coherence() {
-            held.wrote(destination.shared_range(held.atom));
-        }
+        building.wrote_shared_buffer(destination);
         let earlier = [memory_barrier(Reach::Commands)];
         let between = [between()];
         let written = [written()];
@@ -732,7 +729,10 @@ impl BlitCommandEncoder {
         if !texture.is_of(&self.core) || !buffer.is_of(&self.core) {
             return Err(Error::Refused(Refusal::OtherDevice));
         }
-        blittable(texture)?;
+        if texture.memoryless() {
+            self.building().invalid_resource();
+            return Ok(());
+        }
         // A texture buffer's texels are its buffer's bytes: the copy is one between two buffers.
         if let Some(texels) = texture.texel_buffer() {
             return self.texel_copy(texture, texels, (at, size), buffer, layout, way);
@@ -876,11 +876,9 @@ impl BlitCommandEncoder {
         if host {
             building.wrote_host();
         }
-        if let Some(held) = building.coherence() {
-            held.wrote(match into_image {
-                true => texture.shared_range(held.atom),
-                false => buffer.shared_range(held.atom),
-            });
+        match into_image {
+            true => building.wrote_shared_texture(texture),
+            false => building.wrote_shared_buffer(buffer),
         }
         let (layout, access) = match into_image {
             true => (
@@ -1005,9 +1003,7 @@ impl BlitCommandEncoder {
         if buffer.is_shared() {
             building.wrote_host();
         }
-        if let Some(held) = building.coherence() {
-            held.wrote(buffer.shared_range(held.atom));
-        }
+        building.wrote_shared_buffer(buffer);
         let earlier = [memory_barrier(Reach::Commands)];
         let written = [written()];
         let device = &core.device;
@@ -1122,9 +1118,13 @@ impl BlitCommandEncoder {
     /// home layout for the chain and come back in the same call, between a copy's barriers with
     /// one between each level and the next; the command buffer keeps the texture until it retires.
     ///
-    /// Err: [`Refusal::OtherDevice`] for another device's texture; [`Refusal::MemorylessBlit`]
-    /// for a texture of `Memoryless` storage of more than one level (one of one level records
-    /// nothing, as plain Metal's call fails nothing); [`Refusal::MipmapFormat`] for a format
+    /// A texture of `Memoryless` storage of more than one level records nothing, answers `Ok`, and
+    /// fails the command buffer with
+    /// [`CommandBufferError::InvalidResource`](crate::CommandBufferError::InvalidResource), as
+    /// plain Metal's does; one of one level records nothing and fails nothing, as plain Metal's
+    /// call fails nothing.
+    ///
+    /// Err: [`Refusal::OtherDevice`] for another device's texture; [`Refusal::MipmapFormat`] for a format
     /// Apple defines no mipmaps of; [`Gap::MipmapFilter`] where the device's blits do not
     /// filter the texture's image; [`Error::Vulkan`] where the command buffer cannot record.
     pub fn generate_mipmaps(&mut self, texture: &Texture) -> Result<(), Error> {
@@ -1137,12 +1137,16 @@ impl BlitCommandEncoder {
         if d.mipmap_level_count < 2 {
             return Ok(());
         }
-        blittable(texture)?;
+        if texture.memoryless() {
+            building.invalid_resource();
+            return Ok(());
+        }
         if !mipmapped(pixel_format) {
             return Err(Error::Refused(Refusal::MipmapFormat { pixel_format }));
         }
-        // The blit filters the image's own format, so a view in another format's levels, or a
-        // format the image holds through a conversion, would be filtered as other values.
+        // The blit filters the image's own format, so a view in another format's levels, a
+        // target held in its word's format (`Plan`'s `attachment_word`), or a format the image
+        // holds through a conversion, would be filtered as other values.
         use vk::FormatFeatureFlags2 as F;
         let filters = F::BLIT_SRC | F::BLIT_DST | F::SAMPLED_IMAGE_FILTER_LINEAR;
         let (_, optimal) = core.format_features(texture.image_format());
@@ -1167,9 +1171,7 @@ impl BlitCommandEncoder {
         if texture.host_reads() {
             building.wrote_host();
         }
-        if let Some(held) = building.coherence() {
-            held.wrote(texture.shared_range(held.atom));
-        }
+        building.wrote_shared_texture(texture);
         building.overs_after(overs, false);
         use vk::AccessFlags2 as A;
         use vk::PipelineStageFlags2 as S;
@@ -1406,6 +1408,7 @@ impl BlitCommandEncoder {
             // Marked after `ordered_command`, as a copy into a Shared buffer is. The copy writes
             // the block of its bytes, which the host reads (`crate::coherence`).
             building.wrote_host();
+            building.note_wrote_shared(Some(block.memory.id));
             if let Some(held) = building.coherence() {
                 held.wrote(crate::coherence::Range::of_block(
                     &block.memory,

@@ -335,11 +335,9 @@ impl BlitCommandEncoder {
         if host {
             building.wrote_host();
         }
-        if let Some(held) = building.coherence() {
-            held.wrote(match into_image {
-                true => texture.shared_range(held.atom),
-                false => buffer.shared_range(held.atom),
-            });
+        match into_image {
+            true => building.wrote_shared_texture(texture),
+            false => building.wrote_shared_buffer(buffer),
         }
         let earlier = [memory_barrier(Reach::Commands)];
         let device = &core.device;
@@ -451,6 +449,8 @@ impl BlitCommandEncoder {
                     );
                     device.cmd_begin_rendering(command, &info);
                     device.cmd_bind_pipeline(command, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                    // A program's later draw binds its own pipeline again.
+                    building.own_graphics_bound(pipeline);
                     device.cmd_set_viewport(command, 0, &[viewport]);
                     device.cmd_set_scissor(command, 0, &[area]);
                     for (&(_, reference, mask), &block) in draws.iter().zip(&blocks) {

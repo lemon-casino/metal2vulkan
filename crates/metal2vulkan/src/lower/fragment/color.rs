@@ -12,9 +12,12 @@
 //! of earlier draws. Vulkan orders an earlier draw's color write before
 //! a later draw's read of the attachment by a barrier of the subpass's dependency on
 //! itself, by region, which the consumer records between them, but nothing orders the overlapping
-//! fragments of one draw. The function records `PrecisionNote::UnorderedFetchWithinDraw`. It
-//! states `RuntimeFact::FramebufferFetch{color}` for every index it reads, so the render pass can
-//! provide the self-dependency.
+//! fragments of one draw. The function records `PrecisionNote::UnorderedFetchWithinDraw`. A read
+//! in place through the attachment's tile image (`LoweringInputs::tile_image_attachments`,
+//! `fragment::input`) is coherent, ordered as Metal's, and records
+//! `PrecisionNote::UndefinedFetchInHelpers` instead. It states
+//! `RuntimeFact::FramebufferFetch{color}` for every index it reads, so the render pass can provide
+//! the self-dependency.
 //!
 //! **Per sample**. Metal runs a function that reads a color attachment of a multisampled pass once
 //! per covered sample, reading its own sample (measured). Compiled for such a pipeline
@@ -88,6 +91,7 @@ use crate::pipeline::lower_inputs::{ExtendedUnormColor, StorageImageClass};
 use crate::pipeline::sym::{
     ImageAccess, ImageDim, ImageHandleClass, PushField, SampledType, Stage, StorageFormatClass,
 };
+use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::Value as SValue;
@@ -189,9 +193,6 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
         codes,
         plane,
     };
-    // The read is ordered between draws alone, by the consumer's barriers: overlapping fragments
-    // of one draw are not.
-    cx.precision.insert(PrecisionNote::UnorderedFetchWithinDraw);
     // No descriptor holds the attachment: the function reads it through the sampled-texture
     // array's element the consumer pushes for it (`PushField::FetchedColor`), a view of the
     // attachment's own texels, so an extended-range attachment's view holds no raw codes to
@@ -225,11 +226,35 @@ pub(super) fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<Co
         cx.families.fragment.fetch_coord = Some(stage_io::frag_coord(cx));
         cx.facts.insert(RuntimeFact::FramebufferFetch { color });
     }
+    // Read in place where the render pass takes the color as its input attachment: a 2D
+    // element's read of the input's class (`fragment::input`). An alpha-plane read takes its
+    // element, which the attachment feedback loop alone holds at home.
+    let class = cx.families.fragment.texture_fetches.get(&color).copied();
+    if let (Some(class), Some(&input)) = (class, cx.inputs.input_attachments.get(&color)) {
+        if !class.arrayed && !plane && class.sampled_type == input {
+            let alpha_in_red = cx.inputs.alpha_in_red_colors.contains(&color);
+            cx.families
+                .fragment
+                .in_place_colors
+                .insert(color, alpha_in_red);
+            cx.families.fragment.inputs.insert(color, input);
+        }
+    }
     // The alpha plane's element, of the second-plane array the texture family declares.
     if plane {
         cx.families.fragment.plane_fetches.insert(color);
         cx.push.insert(PushField::FetchedPlane { color });
     }
+    // A read in place through the attachment's tile image (`VK_EXT_shader_tile_image`) is
+    // coherent, in rasterization order, as Metal's is, and undefined in a helper invocation on a
+    // device whose `shaderTileImageReadFromHelperInvocation` is false. Any other read is ordered
+    // between draws alone, by the consumer's barriers: overlapping fragments of one draw are not.
+    let tile_image = cx.inputs.tile_image_attachments
+        && cx.families.fragment.in_place_colors.contains_key(&color);
+    cx.precision.insert(match tile_image {
+        true => PrecisionNote::UndefinedFetchInHelpers,
+        false => PrecisionNote::UnorderedFetchWithinDraw,
+    });
     // A `float` color the device's view decodes, an 8-bit sRGB format's through its
     // sRGB EOTF: the interface records the color, whose pipeline notes the decode where the
     // attachment is such a format (`color_writes::pipeline_writes`).
@@ -481,9 +506,11 @@ fn plane_alpha(
 }
 
 /// The texel of color `color`, as its element reads it: at the calling fragment's own texel, at
-/// the invocation's sample for a per-sample function.
-pub(super) fn input_texel(
-    cx: &mut EmitCx<'_>,
+/// the invocation's sample for a per-sample function; for a color read in place
+/// (`FragmentPlan::in_place_colors`), its input attachment's where its pushed word's bit 31 is set
+/// (`fragment::input`).
+pub(super) fn input_texel<'c>(
+    cx: &mut EmitCx<'c>,
     fb: &mut FunctionBuilder<'_>,
     color: u32,
 ) -> BResult<SValue> {
@@ -497,7 +524,18 @@ pub(super) fn input_texel(
     else {
         return Err(cx.fail(format!("fetched color {color} is not planned")));
     };
-    pushed_texel(cx, fb, color, class)
+    let Some(&alpha_in_red) = cx.plan.families.fragment.in_place_colors.get(&color) else {
+        return pushed_texel(cx, fb, color, class);
+    };
+    let texels = class.sampled_type;
+    let word = cx.push_field(fb, PushField::FetchedColor { color, texels })?;
+    let signed = texels == SampledType::Sint;
+    let pushed: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
+        Ok(ArmEnd::FallThrough(vec![pushed_texel(
+            cx, fb, color, class,
+        )?]))
+    });
+    super::input::color_texel(cx, fb, (color, word), (alpha_in_red, signed), pushed)
 }
 
 /// The texel of color `color` read through the sampled-texture array's element the consumer pushes

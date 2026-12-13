@@ -55,6 +55,13 @@
 //! until the device's drop ([`Gauge::SecondPlaneSets`]), so a device on which no such texture
 //! lives holds no descriptor of it. Only a pipeline whose functions read a second plane takes it.
 //!
+//! Set 3 is the input attachments (`pipeline::INPUT_ATTACHMENT_SET`), on a device without the
+//! attachment feedback loop: binding `c` the input attachment of colour attachment `c`, below
+//! `pipeline::IN_PLACE_COLORS`, which a fragment function reads at its own pixel
+//! (`crate::render_pass`). Its layout is made with the device ([`with_inputs_layout`]), and a pass
+//! writes a set of it (`crate::bound`). A pipeline that reads it takes set 2 too: the
+//! second-plane array's layout where the device holds it, else an empty one.
+//!
 //! The consumer names each range of indices it takes ([`Device::grant_indices`]), so resource IDs
 //! are chosen on the guest's side and reproduce in replay. Two classes: textures of every usage
 //! take 1 to 65,535, an index valid in both texture arrays; samplers 1 to 3,999. Index 0 is nil
@@ -70,7 +77,7 @@ use crate::floor::{
 use crate::Device;
 use ash::vk;
 use metal2vulkan::device::KERNEL_BUFFER_BINDINGS;
-use metal2vulkan::pipeline::SECOND_PLANE_SET;
+use metal2vulkan::pipeline::{INPUT_ATTACHMENT_SET, IN_PLACE_COLORS, SECOND_PLANE_SET};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Mutex;
@@ -340,6 +347,11 @@ pub(crate) struct Arrays {
     /// Set 2's layout, the second-plane array's, where the device's limits hold it
     /// (`DeviceProfile::second_planes`).
     planes_layout: Option<vk::DescriptorSetLayout>,
+    /// Set 3's layout, the input attachments' ([`with_inputs_layout`]), and the layout of set 2 in
+    /// a pipeline that reads it: set 2's where the device holds it, else an empty one. Made on a
+    /// device without the attachment feedback loop (`crate::render_pass`), which reads a colour
+    /// attachment at the fragment's own pixel through its input attachment.
+    inputs: Option<[vk::DescriptorSetLayout; 2]>,
     /// Set 2's pool and its one set, made with the first texture that has a second plane
     /// ([`Arrays::plane_set_made`]) and kept until the device's drop. Taken after the grants'
     /// lock where both are.
@@ -356,9 +368,10 @@ pub(crate) struct Arrays {
 }
 
 impl Arrays {
-    /// Makes set 1 and writes every element its default. With `buffers`, set 0's layout holds a
-    /// kernel's storage buffers ([`buffer_bindings`]); without, it is empty. With `planes`, it
-    /// makes set 2's layout, the second-plane array's, and no set of it.
+    /// Makes set 1 and writes every element its default. Set 0's layout holds `buffers` bindings
+    /// of a kernel's buffers ([`buffer_bindings`]); none, empty. With `planes`, it makes set 2's
+    /// layout, the second-plane array's, and no set of it. With `inputs`, it makes set 3's layout,
+    /// the input attachments', and an empty set 2 layout where it makes no set 2 layout.
     ///
     /// # Safety
     ///
@@ -368,11 +381,11 @@ impl Arrays {
     pub(crate) unsafe fn new(
         device: &ash::Device,
         counters: &Counters,
-        (buffers, planes): (bool, bool),
+        (buffers, planes, inputs): (u32, bool, bool),
     ) -> Result<Arrays, Error> {
         let mut made = Made::default();
         // SAFETY: the caller's contract; what was made is destroyed where a later step fails.
-        let arrays = unsafe { made.make(device, counters, (buffers, planes)) };
+        let arrays = unsafe { made.make(device, counters, (buffers, planes, inputs)) };
         if arrays.is_err() {
             // SAFETY: nothing else holds what was made.
             unsafe { made.destroy(device, counters) };
@@ -405,6 +418,18 @@ impl Arrays {
     /// set 2, where the device holds set 2's layout.
     pub(crate) fn planes_set_layouts(&self) -> Option<[vk::DescriptorSetLayout; 3]> {
         (self.planes_layout()).map(|planes| [self.first, self.layout, planes])
+    }
+
+    /// The set layouts of a pipeline whose fragment function reads an input attachment: set 0,
+    /// set 1, set 2 (the second-plane array's where the device holds it, else empty), then set 3,
+    /// on a device that made set 3's layout.
+    pub(crate) fn inputs_set_layouts(&self) -> Option<[vk::DescriptorSetLayout; 4]> {
+        (self.inputs).map(|[inputs, second]| [self.first, self.layout, second, inputs])
+    }
+
+    /// Set 3's layout, the input attachments', on a device that made it.
+    pub(crate) fn inputs_layout(&self) -> Option<vk::DescriptorSetLayout> {
+        self.inputs.map(|[inputs, _]| inputs)
     }
 
     /// Set 2, where a texture with a second plane has made it.
@@ -1058,6 +1083,7 @@ impl Arrays {
             plain: Some(self.plain),
             compare: Some(self.compare),
             planes_layout: self.planes_layout,
+            inputs: self.inputs,
         };
         // SAFETY: the caller's contract; destroying set 2's pool frees its set.
         unsafe {
@@ -1079,6 +1105,8 @@ struct Made {
     plain: Option<vk::Sampler>,
     compare: Option<vk::Sampler>,
     planes_layout: Option<vk::DescriptorSetLayout>,
+    /// Set 3's layout and set 2's in a pipeline that reads it ([`Arrays`]'s `inputs`).
+    inputs: Option<[vk::DescriptorSetLayout; 2]>,
 }
 
 impl Made {
@@ -1089,14 +1117,10 @@ impl Made {
         &mut self,
         device: &ash::Device,
         counters: &Counters,
-        (buffers, planes): (bool, bool),
+        (buffers, planes, inputs): (u32, bool, bool),
     ) -> Result<Arrays, Error> {
-        let bindings = buffer_bindings();
-        let first = vk::DescriptorSetLayoutCreateInfo::default().bindings(if buffers {
-            &bindings[..]
-        } else {
-            &[]
-        });
+        let bindings = buffer_bindings(buffers);
+        let first = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         // SAFETY: the device is live.
         unsafe { supported(device, &first, 0) }?;
         // SAFETY: the device is live.
@@ -1127,6 +1151,37 @@ impl Made {
                     Err(_) => Ok(None),
                 })
             }?;
+        }
+        // Set 3's layout and, where the device made no set 2 layout, an empty one for set 2.
+        if inputs {
+            // SAFETY: the device is live.
+            let made = unsafe {
+                with_inputs_layout(|info| {
+                    supported(device, info, INPUT_ATTACHMENT_SET)?;
+                    device
+                        .create_descriptor_set_layout(info, None)
+                        .map_err(Error::vulkan("vkCreateDescriptorSetLayout"))
+                })
+            }?;
+            let second = match self.planes_layout {
+                Some(planes) => Ok(planes),
+                // SAFETY: the device is live.
+                None => unsafe {
+                    device.create_descriptor_set_layout(
+                        &vk::DescriptorSetLayoutCreateInfo::default(),
+                        None,
+                    )
+                }
+                .map_err(Error::vulkan("vkCreateDescriptorSetLayout")),
+            };
+            match second {
+                Ok(second) => self.inputs = Some([made, second]),
+                Err(error) => {
+                    // SAFETY: nothing uses the layout.
+                    unsafe { device.destroy_descriptor_set_layout(made, None) };
+                    return Err(error);
+                }
+            }
         }
         let sizes = [
             vk::DescriptorPoolSize {
@@ -1194,6 +1249,7 @@ impl Made {
             pool,
             set,
             planes_layout: self.planes_layout,
+            inputs: self.inputs,
             planes: Mutex::new(None),
             plain,
             compare,
@@ -1217,6 +1273,14 @@ impl Made {
             if let Some(pool) = self.pool {
                 device.destroy_descriptor_pool(pool, None);
             }
+            // Set 2's layout in a pipeline that reads set 3 is destroyed here where it is its own,
+            // the empty one, and below where it is the second-plane array's.
+            if let Some([inputs, second]) = self.inputs {
+                device.destroy_descriptor_set_layout(inputs, None);
+                if Some(second) != self.planes_layout {
+                    device.destroy_descriptor_set_layout(second, None);
+                }
+            }
             for layout in [self.planes_layout, self.layout, self.first]
                 .into_iter()
                 .flatten()
@@ -1232,15 +1296,24 @@ impl Made {
 /// slots, at the compute stage alone, bindings `0..31`. A kernel reads the first of them, one
 /// for each buffer argument it reaches through its storage view, in slot order (the translator's
 /// dense set 0); a draw's stages read none.
-pub(crate) fn buffer_bindings(
-) -> [vk::DescriptorSetLayoutBinding<'static>; KERNEL_BUFFER_BINDINGS as usize] {
-    std::array::from_fn(|binding| {
-        vk::DescriptorSetLayoutBinding::default()
-            .binding(binding as u32)
-            .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-            .descriptor_count(1)
-            .stage_flags(vk::ShaderStageFlags::COMPUTE)
-    })
+///
+/// On a device whose kernels read constant-space arguments through uniform buffers
+/// (`Core::constant_views`) `count` is twice that, bindings `31..62` one uniform
+/// buffer each, binding `31 + k` for a kernel whose `k`-th bound slot is such an argument.
+pub(crate) fn buffer_bindings(count: u32) -> Vec<vk::DescriptorSetLayoutBinding<'static>> {
+    (0..count)
+        .map(|binding| {
+            let ty = match binding < KERNEL_BUFFER_BINDINGS {
+                true => vk::DescriptorType::STORAGE_BUFFER,
+                false => vk::DescriptorType::UNIFORM_BUFFER,
+            };
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(binding)
+                .descriptor_type(ty)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+        })
+        .collect()
 }
 
 /// Runs `f` with set 1's layout, `counts` elements in each binding of [`BINDINGS`].
@@ -1307,6 +1380,29 @@ pub(crate) fn with_planes_layout<R>(f: impl FnOnce(&vk::DescriptorSetLayoutCreat
         vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
     let info = vk::DescriptorSetLayoutCreateInfo::default()
         .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
+        .bindings(&bindings)
+        .push_next(&mut binding_flags);
+    f(&info)
+}
+
+/// Runs `f` with set 3's layout, the input attachments' ([`INPUT_ATTACHMENT_SET`]): binding `c`
+/// the input attachment of colour attachment `c`, for each `c` below [`IN_PLACE_COLORS`], at the
+/// fragment stage, partially bound, so a pass writes those of its colours that are their own
+/// inputs alone (`crate::render_pass`). Input attachments are not updated after bind: a pass
+/// writes its set before its first draw that reads it, and its command buffer keeps the set until
+/// it retires (`crate::bound`).
+pub(crate) fn with_inputs_layout<R>(f: impl FnOnce(&vk::DescriptorSetLayoutCreateInfo) -> R) -> R {
+    let bindings: [_; IN_PLACE_COLORS as usize] = std::array::from_fn(|binding| {
+        vk::DescriptorSetLayoutBinding::default()
+            .binding(binding as u32)
+            .descriptor_type(vk::DescriptorType::INPUT_ATTACHMENT)
+            .descriptor_count(1)
+            .stage_flags(vk::ShaderStageFlags::FRAGMENT)
+    });
+    let flags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND; IN_PLACE_COLORS as usize];
+    let mut binding_flags =
+        vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&flags);
+    let info = vk::DescriptorSetLayoutCreateInfo::default()
         .bindings(&bindings)
         .push_next(&mut binding_flags);
     f(&info)

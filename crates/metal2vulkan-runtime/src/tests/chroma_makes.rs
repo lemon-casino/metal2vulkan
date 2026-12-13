@@ -15,7 +15,8 @@
 mod on_device {
     use crate::kernel_map::Chroma;
     use crate::tests::command::on_device::each_device;
-    use crate::tests::draw::on_device::{descriptor, examples, library};
+    use crate::tests::draw::on_device::{descriptor, examples, forms, library};
+    use crate::tests::labels::Label;
     use crate::{
         ColorAttachmentDescriptor, FunctionDescriptor, PixelFormat, RenderPipelineDescriptor,
         RenderPipelineState, StageSource,
@@ -44,7 +45,7 @@ mod on_device {
             *color = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float));
         }
         let cases = [("1 site", one, 1u128), ("40 sites", forty, 1 << 3)];
-        each_device("4:2:2 content make time", |name, _, device| {
+        each_device(Label::Chroma422ContentMakeTime, |name, _, device| {
             for (case, d, slots) in &cases {
                 let made = |what: &str, state: &RenderPipelineState| {
                     let before = device.counters().metrics();
@@ -58,7 +59,11 @@ mod on_device {
                         nanos as f64 / 1e6,
                         state.allocated_size()
                     );
-                    assert_eq!(created, 1, "{name}: {case}: {what}: the pipelines made");
+                    assert_eq!(
+                        created,
+                        forms(&device),
+                        "{name}: {case}: {what}: the pipelines made"
+                    );
                 };
                 let state = (device.new_render_pipeline_state(d, |samplers| {
                     assert!(samplers.is_empty(), "{name}: {case}: {samplers:?}");

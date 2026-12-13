@@ -30,7 +30,8 @@
 mod on_device {
     use crate::cache::{hex, read_record};
     use crate::tests::command::on_device::{each_device, within};
-    use crate::tests::draw::on_device::ABSENT_READ;
+    use crate::tests::draw::on_device::{forms, ABSENT_READ};
+    use crate::tests::labels::Label;
     use crate::tests::{devices_of_the_cfgs_kind, keeps_a_blob, keeps_creations};
     use crate::{
         ColorAttachmentDescriptor, Device, DeviceOptions, Error, FunctionDescriptor, Gap, Gauges,
@@ -126,13 +127,13 @@ mod on_device {
         let mut d = RenderPipelineDescriptor::new(function("rt6_fill_vertex"));
         d.fragment = Some(function("rt6_fill_rgba16float"));
         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float));
-        each_device("render_sample_id", |name, _, device| {
+        each_device(Label::RenderSampleId, |name, _, device| {
             let counters = device.counters();
             let before = counters.metrics();
             let made_state = state(name, &device, &d);
             assert_eq!(
                 made(&before, &counters.metrics()).1,
-                1,
+                forms(&device),
                 "{name}: the fill's pipeline"
             );
             drop(made_state);
@@ -174,7 +175,7 @@ mod on_device {
             (vertex.layouts).insert(buffer, VertexBufferLayoutDescriptor::new(Some(stride)));
         }
         d.vertex_descriptor = Some(vertex);
-        each_device("render_post_process", |name, _, device| {
+        each_device(Label::RenderPostProcess, |name, _, device| {
             match device.new_render_pipeline_state(&d, crate::tests::no_constexpr_samplers) {
                 Ok(made_state) => drop(made_state),
                 Err(error) => panic!("{name}: {error:?}"),
@@ -206,14 +207,14 @@ mod on_device {
             ("blended", blended),
             ("a stencil attachment and two colours", stencil),
         ];
-        each_device("render_shared", |name, _, device| {
+        each_device(Label::RenderShared, |name, _, device| {
             let counters = device.counters();
             let gauges = counters.gauges();
             let before = counters.metrics();
             let a = state(name, &device, &first);
             assert_eq!(
                 made(&before, &counters.metrics()),
-                (2, 1),
+                (2, forms(&device)),
                 "{name}: the first state's lowerings and pipelines"
             );
             let held = counters.gauges();
@@ -234,7 +235,11 @@ mod on_device {
                 let before = counters.metrics();
                 let c = state(name, &device, d);
                 let (lowered, pipelines) = made(&before, &counters.metrics());
-                assert_eq!(pipelines, 1, "{name}: {other}: its own pipeline");
+                assert_eq!(
+                    pipelines,
+                    forms(&device),
+                    "{name}: {other}: its own pipeline"
+                );
                 assert!(lowered <= 2, "{name}: {other}: at most two lowerings");
                 assert!(!shared(&a, &c), "{name}: {other}: another content");
             }
@@ -268,7 +273,7 @@ mod on_device {
             PixelFormat::RGBA16Float,
         ]
         .map(|color| descriptor(&library, "colored_fragment", color));
-        each_device("render_past_cap", |name, _, device| {
+        each_device(Label::RenderPastCap, |name, _, device| {
             device.core().kernels.set_cap(2);
             let counters = device.counters();
             let gauges = || {
@@ -331,7 +336,7 @@ mod on_device {
                 RenderPipelineKind::DepthStencilFormats,
             ),
         ];
-        each_device("render_refused", |name, _, device| {
+        each_device(Label::RenderRefused, |name, _, device| {
             let counters = device.counters();
             for (case, d, kind) in &cases {
                 let before = counters.metrics().pipelines_created;
@@ -398,7 +403,11 @@ mod on_device {
                     [(2, 0), (0, 2)][round],
                     "{name}: device {round}'s lowerings"
                 );
-                assert_eq!(metrics.pipelines_created, 1, "{name}: device {round}");
+                assert_eq!(
+                    metrics.pipelines_created,
+                    forms(&device),
+                    "{name}: device {round}"
+                );
                 drop(made);
                 drop(device);
                 // The teardown ends once the reaper wrote what it was given.
@@ -531,9 +540,13 @@ mod on_device {
                 );
                 drop(made);
                 if let Some(names) = recorded {
+                    // As the device keys its render contents: without the loop, under the input
+                    // attachments' variant.
+                    let mut variant = VariantKey::new();
+                    variant.input_attachments = !device.core().feedback_loop;
                     let keys = (device.core().translator).render_variant_key(
                         &d,
-                        &VariantKey::new(),
+                        &variant,
                         &Budget::standard(),
                         &StageEntries::new(),
                     );

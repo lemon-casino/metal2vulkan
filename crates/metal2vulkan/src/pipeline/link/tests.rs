@@ -150,8 +150,11 @@ pub(super) fn iface(
         reads_unbound_resources: false,
         writes_unbound_resources: false,
         unbound_storage_textures: false,
+        reaches_unbound_handles: false,
         numbered_samplers: Vec::new(),
         own_pixel_textures: Vec::new(),
+        in_place_colors: Vec::new(),
+        in_place_textures: Vec::new(),
         private_bytes: 0,
         handle_float_images: false,
     }

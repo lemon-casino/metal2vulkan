@@ -4,7 +4,10 @@
 //! input reads the attachment's pushed texture at the invocation's pixel (`color`,
 //! `PushField::FetchedColor`, [`pixel`]), which nothing orders against the overlapping fragments
 //! of one draw: the read is ordered between draws alone, by the consumer's barrier of the subpass's
-//! dependency on itself, and notes `PrecisionNote::UnorderedFetchWithinDraw`. The
+//! dependency on itself, and notes `PrecisionNote::UnorderedFetchWithinDraw`. A read in place
+//! through the attachment's tile image (`fragment::input`, `LoweringInputs::tile_image_attachments`)
+//! is coherent instead, ordered after every earlier fragment of the pixel as Metal's is, and notes
+//! `PrecisionNote::UndefinedFetchInHelpers`. The
 //! pixel interlock orders no fetch: it serves raster order groups on memory the function itself
 //! reads and writes (`fragment::rog`).
 //!
@@ -34,7 +37,9 @@
 //! (`Feature::Format`, at the attachment; here, in `color::select_param`, and in
 //! `stage_io::extended_color`). An unblended write, a masked one
 //! included, is built: a kept channel's code is the encode of the `half` the tile keeps there.
-//! `metal2vulkan-runtime` makes no extended-range texture (`Gap::TextureFormat`).
+//! `metal2vulkan-runtime` makes `BGR10_XR`, `BGRA10_XR` and `RGB10A8_2P_XR10` in the UNORM formats
+//! of their bits (`RGB10A8_2P_XR10`'s alpha in an `R8_UNORM` plane of its own), and no `_sRGB` twin
+//! (`Gap::TextureFormat`).
 
 use crate::device::requirements::VkFeature;
 use crate::error::{Capability, Error, Feature, Unsupported};

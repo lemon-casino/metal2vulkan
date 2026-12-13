@@ -16,14 +16,13 @@
 //!
 //! - `Direct` (a 32-lane subgroup; for a quad-only kernel, the subgroup at the size the device
 //!   gives, below) and `PartialFragment` (a narrower fragment subgroup whose upper Metal lanes are
-//!   permanently inactive): the simdgroup is the subgroup, so reductions, scans, votes,
-//!   `is_first`, and `broadcast_first` are the whole-subgroup `OpGroupNonUniform*` instructions,
-//!   and the Metal lane is `SubgroupLocalInvocationId`.
+//!   permanently inactive): the simdgroup is the subgroup, so min, max and bitwise reductions,
+//!   votes, `is_first`, and `broadcast_first` are the whole-subgroup `OpGroupNonUniform*`
+//!   instructions, and the Metal lane is `SubgroupLocalInvocationId`.
 //! - `Cluster32` (a 64- or 128-lane subgroup): the simdgroup is the aligned 32-lane cluster of
-//!   the calling lane, `base = L & ~31`, Metal lane `L & 31`. Reductions are `ClusteredReduce`
-//!   with cluster size 32, votes and `is_first`/`broadcast_first` read the cluster's ballot word
-//!   (`L >> 5`), absolute shuffles are `base | (idx & 31)`, and prefix sums are an exact
-//!   in-order sum over the active lanes of the cluster.
+//!   the calling lane, `base = L & ~31`, Metal lane `L & 31`. Min, max and bitwise reductions are
+//!   `ClusteredReduce` with cluster size 32, votes and `is_first`/`broadcast_first` read the
+//!   cluster's ballot word (`L >> 5`), and absolute shuffles are `base | (idx & 31)`.
 //! - `Emulated` (a kernel no subgroup tier runs, [`workgroup`], or any kernel compiled under
 //!   `LoweringInputs::emulated_simdgroups`, the variant a dispatch with a partial simdgroup runs
 //!   on): simdgroup `k` is the linear threads `[32k, 32k + 32)` of `LocalInvocationIndex`, and
@@ -33,6 +32,13 @@
 //!   lane past the thread count, or not live in a divergent block, reads the calling lane's value
 //!   instead: a thread reads only from an active thread (MSL 4.1 section 6.10.2), so the value is
 //!   not promised.
+//!
+//! On every subgroup tier a sum, product, prefix sum or prefix product is a tree of lane reads
+//! with ordinary arithmetic, never the device's subgroup arithmetic (`group::shuffle_tree`): five
+//! rounds, each reading the other block's partial, of lane `m ^ d` where every lane of the
+//! simdgroup takes part (rounds 1 and 2 by quad swaps where the stage takes quad instructions,
+//! the others by shuffle-xors) and of the block's first live lane by the ballot where some lane
+//! may not.
 //!
 //! **The widest mode.** Where the device's compiler chooses a kernel's SIMD width itself
 //! (`subgroupSizeControl` with `minSubgroupSize` below 32 and `maxSubgroupSize` 32, as ANV's
@@ -103,8 +109,8 @@
 //! simdgroup or quad shuffle, shuffle-xor, relative shuffle, rotation, broadcast by lane, or fill,
 //! [`group::reads_lanes`]) where some lane of its group may not take part ([`partly_live`]) takes
 //! the ballot of the lanes executing it and reads a lane whose bit is clear through the calling
-//! lane (a `half` simdgroup sum's or product's rounds are clustered reductions, each block's first
-//! lane found by the ballot, `group::half_tree`), so no shuffle names an invocation outside the
+//! lane (a simdgroup sum's or product's rounds read each block's first lane found by the ballot,
+//! `group::shuffle_tree`), so no shuffle names an invocation outside the
 //! shuffle's tangle: SPIR-V makes such a shuffle's result poison, and a branch or an index that
 //! consumes poison is undefined behavior. What a lane reads in place of one that takes no part is
 //! unspecified: a thread reads only from an active thread (MSL 4.1 section 6.10.2), so the value is
@@ -166,7 +172,11 @@
 //! product is rounded to its format. A `half` simdgroup sum or product is Metal's tree of `half`
 //! operations on every tier, each step rounded (`group::half_tree`, measured); the other float
 //! sums, products and prefix sums and products of a simdgroup record
-//! `PrecisionNote::ReductionOrder`. A `double` needs `shaderSubgroupExtendedTypes`. Metal has no
+//! `PrecisionNote::ReductionOrder`. A float minimum or maximum is the device's on every tier and
+//! records `PrecisionNote::NativeMinMax`; on the subgroup tiers, where SPIR-V makes the device's
+//! reduction poison when every lane whose value it uses is NaN, the lanes vote on their NaN
+//! operands and each answers its own NaN there, Metal's NaN in kind (`group::reduce`); a call that
+//! carries `nnan` takes no vote. A `double` needs `shaderSubgroupExtendedTypes`. Metal has no
 //! simdgroup or quad function that moves or combines 64-bit integers, so a call of one is
 //! `InvalidInput` on every profile; a 64-bit mask is not such a value.
 //!
@@ -215,7 +225,7 @@ use std::collections::BTreeSet;
 
 use crate::air::error::IntrinsicError;
 use crate::air::intrinsics::{AirIntrinsic, Elem, Group, GroupOp, GroupScope, LlvmIntrinsic, Sign};
-use crate::air::ir::{Call, Callee, Inst, InstId, InstKind, Value, ValueId};
+use crate::air::ir::{Call, Callee, FastMath, Inst, InstId, InstKind, Value, ValueId};
 use crate::budget::Meter;
 use crate::device::requirements::VkFeature;
 use crate::device::subgroup::{self, OpBits, SimdClass, Tier};
@@ -261,11 +271,23 @@ pub struct GroupPlan {
     /// partly live blocks; elsewhere it is a shuffle from the lane it reads, through the live lanes
     /// outside kernels, where a quad may lack a lane.
     pub quad_instructions: bool,
+    /// The function is a kernel or fragment function whose stage takes Vulkan's quad
+    /// instructions, which Vulkan gives those two stages without
+    /// `subgroupQuadOperationsInAllStages`: where every lane takes part, a simdgroup sum's,
+    /// product's or prefix form's rounds 1 and 2 read the other block by
+    /// `OpGroupNonUniformQuadSwap` there, and by shuffle-xors by 1 and 2 elsewhere, the same lanes
+    /// (`group::other_block`).
+    pub quad_swaps: bool,
     /// The function is a fragment function, whose quads hold helpers ([`full_quads`]): a quad
     /// operation that reads only its quad reads it through quad instructions, which Vulkan runs
     /// over the quad's helpers whatever the entry's reconvergence (section 9.31, "Helper
     /// Invocations").
     pub helpers: bool,
+    /// The call carries no `nnan`, so a NaN operand is a value the operation answers: a float
+    /// minimum or maximum on a subgroup tier votes on its NaN operands (`group::reduce`). Under
+    /// `nnan` LLVM makes a NaN operand poison, and MSL leaves it undefined under fast math (section
+    /// 8.1): there is no NaN to keep, and no vote.
+    pub nans: bool,
 }
 
 /// The simd strategies.
@@ -1228,7 +1250,10 @@ fn select_group(
         konst,
         quad_instructions: cx.stage == Stage::Kernel
             && cx.profile.fields().subgroup.quad_instructions(cx.stage),
+        quad_swaps: matches!(cx.stage, Stage::Kernel | Stage::Fragment)
+            && cx.profile.fields().subgroup.quad_instructions(cx.stage),
         helpers: cx.stage == Stage::Fragment,
+        nans: !call.fmf.contains(FastMath::NNAN),
     };
     group::check(&plan).map_err(|()| not_lowered())?;
     if matches!(
@@ -1239,11 +1264,19 @@ fn select_group(
         // `nsz` on the call, the entry keeps signed zeros, infinities, and NaNs.
         arith::fp_env(cx, call.fmf, form);
     }
-    // A float sum's or product's association order is the device's; Metal's measured order is a
-    // pairwise tree over the lanes for the reductions, which a `half` simdgroup sum or product
-    // takes on every tier (`group::half_tree`). A quad's reads its lanes on every tier in Metal's
-    // order (measured): a prefix sum or product one by one in lane order, a reduction as
-    // `(x0 op x1) op (x2 op x3)`.
+    // A float minimum or maximum is the device's on every tier: the subgroup `FMin` and `FMax`,
+    // or `NMin` and `NMax` in the quad's and the emulated tier's folds, whose pick of two NaNs, of
+    // `+0` and `-0`, and of an `f32` denormal is the device's; and where every active lane is NaN
+    // a subgroup tier answers the calling lane's own (`group::reduce`), where Metal's bits are not
+    // measured.
+    if matches!(arith, Some(GroupArith::FMin | GroupArith::FMax)) {
+        cx.precision.insert(PrecisionNote::NativeMinMax);
+    }
+    // A float sum's or product's association order can differ from Metal's: every tier takes the
+    // pairwise tree over the lanes for a simdgroup reduction (`group::shuffle_tree`), Metal's
+    // measured order for a `half` one (`group::half_tree`), and its own order for a prefix sum. A
+    // quad's reads its lanes on every tier in Metal's order (measured): a prefix sum or product one
+    // by one in lane order, a reduction as `(x0 op x1) op (x2 op x3)`.
     if matches!(arith, Some(GroupArith::FAdd | GroupArith::FMul))
         && g.scope != GroupScope::Quad
         && !group::half_tree(&plan)

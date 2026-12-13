@@ -411,10 +411,29 @@ pub(crate) fn identity_id(
         return Err(cx.fail(format!("texture slot {index} is not planned")));
     };
     let id = cx.push_field(fb, crate::pipeline::sym::PushField::SlotGuestBase(slot))?;
-    Ok((
-        fb.composite_extract(id, &[0])?,
-        fb.composite_extract(id, &[1])?,
-    ))
+    let low = fb.composite_extract(id, &[0])?;
+    // An in-place slot's low word holds its element's index in its low bits
+    // (`fragment::input::INDEX_MASK`), beside the in-place bit and color its texel read tests.
+    let low = match cx.plan.families.texture.in_place.contains_key(&index) {
+        true => {
+            let mask = fb.u32_const(crate::lower::fragment::input::INDEX_MASK)?;
+            let mask = fb.module().const_value(mask)?;
+            fb.binary(BinOp::BitwiseAnd, low, mask)?
+        }
+        false => low,
+    };
+    Ok((low, fb.composite_extract(id, &[1])?))
+}
+
+/// Under the identity domains, in-place texture slot `index`'s low word as pushed
+/// (`TexturePlan::in_place`): its element's index, and where bit 31 is set the color whose input
+/// attachment its texel read reads (`fragment::input`).
+fn in_place_word(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, index: u32) -> BResult<SValue> {
+    let Some(slot) = cx.plan.families.texture.slots.get(&index).map(|s| s.slot) else {
+        return Err(cx.fail(format!("texture slot {index} is not planned")));
+    };
+    let id = cx.push_field(fb, crate::pipeline::sym::PushField::SlotGuestBase(slot))?;
+    fb.composite_extract(id, &[0])
 }
 
 /// Under the identity domains, texture slot `index`'s word alone ([`identity_id`]'s high word).
@@ -625,6 +644,18 @@ fn heap_alpha_one(fb: &mut FunctionBuilder<'_>, h: HeapFlags) -> BResult<SValue>
     fb.binary(BinOp::INotEqual, flag, zero)
 }
 
+/// The class and declaration of heap group `group`.
+fn heap_declared(
+    cx: &mut EmitCx<'_>,
+    group: u32,
+) -> BResult<(crate::pipeline::sym::ImageHandleClass, ImageDecl)> {
+    let h = cx.plan.families.texture.heap.get(&group);
+    match h.and_then(|h| h.class.zip(h.decl)) {
+        Some(declared) => Ok(declared),
+        None => Err(cx.fail(format!("heap group {group} is not declared"))),
+    }
+}
+
 /// Element `handle` of heap group `group`'s array: its declaration, the image loaded through a
 /// `NonUniform` access chain, whether the handle is live (not the null element), and the handle
 /// where it carries the out-of-bounds-alpha flag, in the group's own class.
@@ -634,12 +665,41 @@ pub(crate) fn heap_element(
     group: u32,
     handle: ValueId,
 ) -> BResult<HeapElement> {
-    let h = cx.plan.families.texture.heap.get(&group);
-    let declared = h.and_then(|h| h.class.zip(h.decl));
-    let Some(declared) = declared else {
-        return Err(cx.fail(format!("heap group {group} is not declared")));
-    };
+    let declared = heap_declared(cx, group)?;
     heap_element_of(cx, fb, declared, handle)
+}
+
+/// The pointer to the element of heap handle `handle` in the array of heap group `group`'s `R32`
+/// class, and that class's declaration: the pointer a texture atomic's `OpImageTexelPointer` takes.
+pub(crate) fn heap_element_pointer(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    group: u32,
+    handle: ValueId,
+) -> BResult<(ImageDecl, SValue)> {
+    let h = cx.plan.families.texture.heap.get(&group);
+    let Some((class, decl)) = h.and_then(|h| h.atomic) else {
+        return Err(cx.fail(format!("heap group {group} has no atomic class")));
+    };
+    let (pointer, _) = heap_pointer_of(cx, fb, class, handle)?;
+    Ok((decl, pointer))
+}
+
+/// The pointer to the element of heap handle `handle` in the array of heap class `class`, and the
+/// handle's operand.
+fn heap_pointer_of(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    class: crate::pipeline::sym::ImageHandleClass,
+    handle: ValueId,
+) -> BResult<(SValue, SValue)> {
+    let Some(g) = cx.decl.families.texture.heap.get(&class).copied() else {
+        return Err(cx.fail(format!("heap class {class:?} is not declared")));
+    };
+    let base = fb.module().global_value(g)?;
+    let h = cx.operand(fb, handle)?;
+    let element = heap_element_index(cx, fb, h)?;
+    Ok((fb.access_chain_non_uniform(base, element)?, h))
 }
 
 /// The element of heap handle `handle` in the array of heap class `class`, declared `decl`.
@@ -649,17 +709,11 @@ fn heap_element_of(
     (class, decl): (crate::pipeline::sym::ImageHandleClass, ImageDecl),
     handle: ValueId,
 ) -> BResult<HeapElement> {
-    let Some(g) = cx.decl.families.texture.heap.get(&class).copied() else {
-        return Err(cx.fail(format!("heap class {class:?} is not declared")));
-    };
-    let base = fb.module().global_value(g)?;
-    let h = cx.operand(fb, handle)?;
-    let element = heap_element_index(cx, fb, h)?;
+    let (p, h) = heap_pointer_of(cx, fb, class, handle)?;
     let flagged = match cx.plan.families.access.heap_alpha {
         true => Some(HeapFlags(h)),
         false => None,
     };
-    let p = fb.access_chain_non_uniform(base, element)?;
     let img = fb.load(p, MemAccess::default())?;
     Ok(HeapElement {
         decl,
@@ -686,7 +740,7 @@ pub(crate) fn live_or_zero(
 pub(super) fn coord_len(decl: &ImageDecl) -> u8 {
     let plane = match decl.dim {
         Dim::D1 | Dim::Buffer => 1,
-        Dim::D2 | Dim::Cube | Dim::SubpassData => 2,
+        Dim::D2 | Dim::Cube | Dim::SubpassData | Dim::TileImageDataEXT => 2,
         Dim::D3 => 3,
     };
     plane + u8::from(decl.arrayed)
@@ -844,8 +898,8 @@ fn from_image(
     let x = match decl.class {
         StorageImageClass::Identity => x,
         StorageImageClass::SwizzleBgra => swizzle_bgra(fb, x)?,
-        // An 8-bit sRGB format's codes, through its UNORM alias: decoded by the device's
-        // transfer, as a UNORM twin's are (alpha 1 for an RGBX format's).
+        // An 8-bit sRGB format's codes, through its UNORM alias: decoded by the MSL transfer
+        // through the device's `Pow` (alpha 1 for an RGBX format's).
         StorageImageClass::SrgbEncode => {
             let x = match decl.x_channel {
                 true => x_channel_read(fb, decl, x)?,
@@ -876,8 +930,8 @@ fn from_image(
 }
 
 /// The held texel (`form`, a `half` or `float` result) of texel `x` (a `vec4` of `f32`) of an
-/// 8-bit sRGB texture that the device has no sRGB view of (a storage image's UNORM alias, a
-/// format's UNORM twin): each lane an 8-bit code `c` as the UNORM view reads it, `c / 255`, or the
+/// 8-bit sRGB texture that the device has no sRGB view of (a storage image's UNORM alias): each
+/// lane an 8-bit code `c` as the UNORM view reads it, `c / 255`, or the
 /// device's filter of such codes. A color lane is decoded by the MSL transfer through the device's
 /// division and `Pow` (`pack::srgb_decode_texel`), an alpha lane kept, and a `half` result is the
 /// `float` value rounded to nearest even. Metal decodes each code through its twelve-bit table
@@ -1624,7 +1678,11 @@ fn unchecked_in_range(
     Ok(ok)
 }
 
-fn read_texel(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BResult<ReadTexel> {
+fn read_texel<'c>(
+    cx: &mut EmitCx<'c>,
+    fb: &mut FunctionBuilder<'_>,
+    r: &Read,
+) -> BResult<ReadTexel> {
     // A two-plane 3D texture's read takes its first texel ([`planes_volume`]).
     let volume = decl_of(cx, &r.image).is_some_and(|d| planes_volume(&d));
     // A storage read's level is its level views'; a sampled read's, its `Lod`.
@@ -1751,9 +1809,22 @@ fn read_texel(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BR
     } else {
         texel_memory(cx, fb, &r.image, r.coherent)?
     };
-    let texel = match sampled {
-        true => fb.fetch(img, coord, &ops)?,
-        false => fb.read(img, coord, &ops, mem)?,
+    // An own-pixel slot's fetch reads the pass's input attachment where its word says so
+    // (`fragment::input`), the element's texel elsewhere.
+    let in_place = match r.image {
+        ImageRef::Slot(index) if sampled => {
+            (cx.plan.families.texture.in_place.get(&index)).map(|colors| (index, colors.clone()))
+        }
+        _ => None,
+    };
+    let texel = match (sampled, in_place) {
+        (true, Some((index, colors))) => {
+            let word = in_place_word(cx, fb, index)?;
+            let fetch = move |fb: &mut FunctionBuilder<'_>| fb.fetch(img, coord, &ops);
+            crate::lower::fragment::input::slot_texel(cx, fb, (word, &colors), fetch)?
+        }
+        (true, None) => fb.fetch(img, coord, &ops)?,
+        (false, _) => fb.read(img, coord, &ops, mem)?,
     };
     // A 4:2:2 texture's texel: its bytes decoded as Metal reads them, where the function decodes
     // its texture (`super::chroma`).
@@ -2185,18 +2256,29 @@ fn query_value(
             }
         }
         QueryKind::Levels => {
-            // A storage image's level count is the binder's.
+            // A slot's storage image's level count is the binder's; a heap element's is the sampled
+            // view's at its element.
             let n = match storage {
-                true => {
-                    let ImageRef::Slot(index) = q.image else {
-                        return Err(cx.fail("a heap storage image's level count"));
-                    };
-                    let Some(slot) = cx.plan.families.texture.slots.get(&index).map(|s| s.slot)
-                    else {
-                        return Err(cx.fail(format!("texture slot {index} is not planned")));
-                    };
-                    cx.push_field(fb, crate::pipeline::sym::PushField::TextureLevels(slot))?
-                }
+                true => match q.image {
+                    ImageRef::Slot(index) => {
+                        let Some(slot) = cx.plan.families.texture.slots.get(&index).map(|s| s.slot)
+                        else {
+                            return Err(cx.fail(format!("texture slot {index} is not planned")));
+                        };
+                        cx.push_field(fb, crate::pipeline::sym::PushField::TextureLevels(slot))?
+                    }
+                    // A query of a storage image needs a sampled one (VUID-StandaloneSpirv-
+                    // OpImageQuerySizeLod-04659): the count is that of the sampled view at the
+                    // same element.
+                    ImageRef::Heap { group, handle } => {
+                        let planned = cx.plan.families.texture.heap.get(&group);
+                        let Some(levels) = planned.and_then(|h| h.levels) else {
+                            return Err(cx.fail("a heap storage image's level count is unplanned"));
+                        };
+                        let element = heap_element_of(cx, fb, levels, handle)?;
+                        fb.query(ImageQuery::Levels, element.img)?
+                    }
+                },
                 false => fb.query(ImageQuery::Levels, img)?,
             };
             match volume {

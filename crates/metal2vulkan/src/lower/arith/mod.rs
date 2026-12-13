@@ -96,7 +96,7 @@ use crate::air::ir::{
 use crate::air::Entry;
 use crate::budget::Meter;
 use crate::device::{DeviceProfile, FloatWidth};
-use crate::error::Error;
+use crate::error::{Error, Unsupported};
 use crate::lower::access;
 use crate::lower::emit::EmitCx;
 use crate::lower::select::{FamilyPlans, Plan, SelectCx};
@@ -672,6 +672,10 @@ pub struct ArithPlan {
     /// The composite representation of each member-wise phi: a `phi` of an aggregate that holds
     /// a pointer ([`aggregate::phi_type`]).
     pub phis: BTreeMap<InstId, DemoteTy>,
+    /// The refusal each member-wise phi that has no composite type met while it was planned,
+    /// which the phi's selection, its extractions and the phis it feeds return
+    /// ([`aggregate::phi_refusal`]).
+    pub unplanned: BTreeMap<InstId, Unsupported>,
     /// How each member-wise phi's value on the edge from a block is assembled from its incoming
     /// aggregate's members ([`aggregate::incoming`]).
     pub incoming: BTreeMap<(InstId, BlockId), aggregate::Build>,
@@ -1149,6 +1153,7 @@ pub fn select(
     if aggregate::involved(cx, inst) {
         return aggregate::select(cx, at, inst);
     }
+    aggregate::refuse_supplier(cx, inst)?;
     if chunk::involved(cx, inst) {
         return chunk::select(cx, at, inst, m);
     }
@@ -1958,9 +1963,8 @@ impl FloatFacts {
 /// The notes of a call of float function `op` on form `f` lowered as the function itself: the
 /// device's precision where the call takes the device's instruction for one of Metal's functions,
 /// `fabs`, `sign`, `fract` and `fast::sqrt` included ([`FloatFn::native_instruction`],
-/// `NativeTranscendentals`), else the function's precision ([`FloatFn::precision`]); `round`'s
-/// zero, C99's, on every device ([`FloatFn::composed_on_every_device`], `NativeTranscendentals`);
-/// its division's (`DeviceArithmetic` and `NativeDivision` for [`FloatFn::divides`]); and its
+/// `NativeTranscendentals`), else the function's precision ([`FloatFn::precision`]); its
+/// division's (`DeviceArithmetic` and `NativeDivision` for [`FloatFn::divides`]); and its
 /// `f32` denormals' and NaNs' where they are left to the device (`denormals`, `nans`,
 /// [`device_float_notes`]).
 ///
@@ -1984,9 +1988,8 @@ fn function_notes(
     } else if !exact {
         notes.extend(precision_note(op.precision()));
     }
-    // `round`'s composition on every device: C99's `-0`, where Metal answers `+0`; and a `half`
-    // `fmod`'s zero, the `float` remainder's sign.
-    if op.composed_on_every_device() || op.half_zero_of_float(f) {
+    // A `half` `fmod`'s zero, the `float` remainder's sign.
+    if op.half_zero_of_float(f) {
         notes.insert(PrecisionNote::NativeTranscendentals);
     }
     if op.divides() {

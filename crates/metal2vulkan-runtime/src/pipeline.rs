@@ -86,7 +86,8 @@ use metal2vulkan::pipeline::{
     ComputePipeline, ComputePipelineDescriptor, DescriptorSetLayout, FunctionDescriptor,
     KernelVariant, LinkedFunctions, LoweringInputs, NumberedSampler, PrecisionNote, PushField,
     PushLoc, RuntimeFact, SamplerRef, SlotClass, SlotInterface, SlotRef, SpecKey, Stage,
-    StageEntries, StageSource, TextureAccess, TextureSlot, GRID_TILE_THREADS, SECOND_PLANE_SET,
+    StageEntries, StageSource, TextureAccess, TextureSlot, GRID_TILE_THREADS, INPUT_ATTACHMENT_SET,
+    IN_PLACE_COLORS, SECOND_PLANE_SET,
 };
 use metal2vulkan::Budget;
 use std::collections::BTreeSet;
@@ -794,10 +795,16 @@ pub(crate) type Key<'a> = ([u32; 3], &'a Lengths, bool);
 pub(crate) struct Interface {
     /// Each buffer slot the kernel uses, with its access.
     pub(crate) buffers: Vec<(u32, Access)>,
-    /// The buffer slot of each binding of set 0, in binding order: the slots the kernel reaches
-    /// through storage buffers there, on a device that binds them (`crate::bound`); empty where
-    /// it reaches every one at its device address.
-    pub(crate) views: Vec<u32>,
+    /// The buffer slot of each place of set 0, in place order, and whether the kernel reaches it
+    /// through a uniform buffer there (binding `31 + place`, `DeviceProfile::binds_constant_buffers`)
+    /// rather than a storage buffer (binding `place`), on a device that binds them
+    /// (`crate::bound`); empty where it reaches every one at its device address.
+    pub(crate) views: Vec<(u32, bool)>,
+    /// Each slot of [`Interface::views`] the kernel reaches through a uniform view, with the
+    /// alignment its module takes the slot's address to have, less 1, as
+    /// [`FieldValue::BindOffset`]'s `mask`: no field carries it, since the view starts at the
+    /// slot's address, so the dispatch checks the address against it here.
+    pub(crate) uniform_masks: Vec<(u32, u64)>,
     /// Each texture slot the kernel uses, with its access.
     pub(crate) textures: Vec<(u32, Access)>,
     /// Each texture slot the kernel uses, with the usage Metal asks of the texture bound there
@@ -839,6 +846,10 @@ pub(crate) struct Interface {
     /// is not one of its bound slots (`PipelineInterface::unbound_storage_textures`): an
     /// argument buffer's `access::write` or `access::read_write` texture, a resource ID.
     pub(crate) unbound_storage: bool,
+    /// Whether the kernel may reach a resource through something other than its bound slots, for
+    /// any use (`PipelineInterface::reaches_unbound_handles`): a command buffer that dispatches it
+    /// holds every release committed after it until it retires (`crate::command::Unbound`).
+    pub(crate) reaches_unbound: bool,
     /// Whether the kernel writes memory another invocation or a later command can read
     /// (`PipelineInterface::writes_memory`): a dispatch of a kernel without it records nothing.
     pub(crate) has_effects: bool,
@@ -995,10 +1006,11 @@ pub(crate) enum FieldValue {
     /// of 4 under a mask past 3, where it runs the variant that holds the slot to what its
     /// accesses need (`LoweringInputs::word_bound_buffers`).
     BufferAddress { slot: u32, mask: u64 },
-    /// A `u32`: the bytes from the first byte of the slot's set-0 descriptor (`crate::bound`) to
-    /// the slot's address, its buffer's first byte rounded down to the buffer base alignment there:
-    /// that distance plus the bind offset for a buffer, 0 for a `set_bytes` copy and where nothing
-    /// is bound (the translator's `PushField::SlotBindOffset`). `mask` is as
+    /// A `u32`: the bytes from the first byte of the slot's set-0 storage descriptor
+    /// (`crate::bound`) to the slot's address, its buffer's first byte rounded down to the buffer
+    /// base alignment there: that distance plus the bind offset for a buffer, 0 for a `set_bytes`
+    /// copy and where nothing is bound (the translator's `PushField::SlotBindOffset`). A uniform
+    /// view, whose descriptor starts at the slot's address, has none. `mask` is as
     /// [`FieldValue::BufferAddress`]'s, and the dispatch checks the slot's address against it as
     /// it checks that field's.
     BindOffset { slot: u32, mask: u64 },
@@ -1048,6 +1060,12 @@ pub(crate) enum FieldValue {
     /// `MTLBufferLayoutStrideDynamic` there fetches at (the translator's
     /// `PushField::StageInStride`).
     StageInStride(u32),
+    /// A `u32`: the low 32 bits of the stride the vertex buffer at the slot was bound with
+    /// (`setVertexBuffer:offset:attributeStride:atIndex:` and its forms), 0 for a plain bind and
+    /// where nothing is bound, which a vertex function's pulled layout of
+    /// `MTLBufferLayoutStrideDynamic` there fetches at (the translator's
+    /// `PushField::VertexBufferStride`).
+    VertexStride(u32),
     /// A `u32` the content fixes: a post-tessellation vertex function's pulled layout's stride,
     /// the descriptor's.
     Word(u32),
@@ -1229,14 +1247,7 @@ impl crate::Device {
             }));
         }
         let core = self.core();
-        let key = KernelKey {
-            pipeline: core.translator.compute_pipeline_key(descriptor),
-            required: descriptor.required_threads_per_threadgroup,
-            srgb: [0; 2],
-            words: 0,
-            arrays: 0,
-            chroma: Chroma::default(),
-        };
+        let key = KernelKey::compute(core, descriptor);
         let compiled = match core.kernels.find(&key) {
             Some(compiled) => compiled,
             None => {
@@ -1284,7 +1295,7 @@ impl Compiled {
     fn of(
         core: &Arc<Core>,
         descriptor: &ComputePipelineDescriptor,
-        (srgb, words, chroma): (u128, u32, Chroma),
+        (srgb, words, chroma): (u128, u64, Chroma),
     ) -> Result<Compiled, Error> {
         let core = Arc::clone(core);
         let budget = Budget::standard();
@@ -1321,6 +1332,19 @@ impl Compiled {
                 inputs.chroma_handles = chroma.handles;
                 inputs.two_plane_slots = chroma_slots(Stage::Kernel, chroma.planes[0]);
                 inputs.two_plane_handles = chroma.plane_handles;
+                // Constant-space slots through uniform buffers where the device binds them so,
+                // which this state can lower again as storage buffers for a dispatch that needs
+                // it (`LoweringInputs::uniform_constant_buffers`); the slots no uniform range
+                // holds, in the high half (`LoweringInputs::storage_constant_buffers`).
+                inputs.uniform_constant_buffers = core.constant_views;
+                inputs.storage_constant_buffers = (0..BUFFER_SLOTS)
+                    .filter(|&index| words >> (32 + index) & 1 == 1)
+                    .map(|index| SlotRef {
+                        stage: Stage::Kernel,
+                        class: SlotClass::Buffer,
+                        index,
+                    })
+                    .collect();
                 let plain = translating(&core, || {
                     translator.kernel_inputs_read(function, &inputs, &budget, entries)
                 })
@@ -1422,6 +1446,13 @@ impl Compiled {
                 // variant states `GridTiles`: a module without it observes its partition or is
                 // the plain module, and runs at its own size.
                 let partial = (!grid_tiles(&pipeline)).then_some(Partial::Absent);
+                // A constant-space argument it reads through a uniform buffer has no variant
+                // that reads it through a storage buffer, which a binding no uniform range holds
+                // needs: refused (`LoweringInputs::uniform_constant_buffers`).
+                let views = kernel_views(&pipeline.layout.sets).unwrap_or_default();
+                if let Some(&(index, _)) = views.iter().find(|&&(_, uniform)| uniform) {
+                    return Err(gap(KernelInputKind::UniformConstantBuffer { index }));
+                }
                 let imageblock = declares_imageblock(descriptor, function, &budget);
                 let answers = Answers::of(&pipeline, imageblock);
                 let (whole, notes) = made(&core, pipeline, required)?;
@@ -1905,6 +1936,17 @@ pub(crate) fn interface(
             }
         }
     }
+    // The mask of the alignment the module takes buffer slot `index`'s address to have, 0 where it
+    // takes none.
+    let mask_of = |index: u32| {
+        (aligned.iter())
+            .find(|&&(slot, _)| slot == index)
+            .map_or(0, |&(_, mask)| mask)
+    };
+    let uniform_masks = (views.iter())
+        .filter(|&&(_, uniform)| uniform)
+        .map(|&(slot, _)| (slot, mask_of(slot)))
+        .collect();
     let mut buffers = Vec::new();
     let mut textures = Vec::new();
     let mut usages = Vec::new();
@@ -1980,10 +2022,7 @@ pub(crate) fn interface(
                 ) => match class {
                     SlotClass::Buffer => FieldValue::BufferAddress {
                         slot: index,
-                        mask: aligned
-                            .iter()
-                            .find(|&&(slot, _)| slot == index)
-                            .map_or(0, |&(_, mask)| mask),
+                        mask: mask_of(index),
                     },
                     SlotClass::Texture => FieldValue::TextureId(index),
                     SlotClass::Sampler => FieldValue::SamplerId(index),
@@ -2042,7 +2081,8 @@ pub(crate) fn interface(
                     }),
                     _,
                 ) => FieldValue::BufferBounds(index),
-                // A slot of set 0's (`crate::bound`).
+                // A storage view of set 0's (`crate::bound`); a uniform view starts at the slot's
+                // address and takes none.
                 (
                     PushField::SlotBindOffset(SlotRef {
                         stage: Stage::Kernel,
@@ -2050,12 +2090,9 @@ pub(crate) fn interface(
                         index,
                     }),
                     _,
-                ) if views.contains(&index) => FieldValue::BindOffset {
+                ) if views.contains(&(index, false)) => FieldValue::BindOffset {
                     slot: index,
-                    mask: aligned
-                        .iter()
-                        .find(|&&(slot, _)| slot == index)
-                        .map_or(0, |&(_, mask)| mask),
+                    mask: mask_of(index),
                 },
                 (PushField::ZeroAddress, _) => FieldValue::ZeroAddress,
                 (PushField::PrivateArenaAddress, _) => FieldValue::PrivateArena,
@@ -2152,6 +2189,7 @@ pub(crate) fn interface(
     Ok(Interface {
         buffers,
         views,
+        uniform_masks,
         textures,
         usages,
         storage_reads,
@@ -2164,6 +2202,7 @@ pub(crate) fn interface(
         planes: reads_second_planes(&pipeline.layout.sets),
         writes_unbound: translated.writes_unbound_resources,
         unbound_storage: translated.unbound_storage_textures,
+        reaches_unbound: translated.reaches_unbound_handles,
         has_effects: translated.writes_memory,
         push_len,
         block_len,
@@ -2194,24 +2233,32 @@ pub(crate) fn gap(kind: KernelInputKind) -> Error {
 /// `RuntimeFact::RobustStorageBuffers`, in binding order: each binding one storage buffer of a
 /// kernel buffer slot, within the device's set 0 (`crate::arrays::buffer_bindings`). None where a
 /// binding is anything else.
-fn kernel_views(sets: &[DescriptorSetLayout]) -> Option<Vec<u32>> {
+fn kernel_views(sets: &[DescriptorSetLayout]) -> Option<Vec<(u32, bool)>> {
     let Some(set) = sets.iter().find(|set| set.set == 0) else {
         return Some(Vec::new());
     };
     (set.bindings.iter().enumerate())
         .map(|(at, binding)| {
             let ty: vk::DescriptorType = binding.ty.into();
+            // A uniform buffer at its place past the storage bindings, on a device that binds
+            // constant-space arguments so (`crate::arrays::buffer_bindings`).
+            let (place, uniform) = match ty {
+                vk::DescriptorType::STORAGE_BUFFER => (binding.binding, false),
+                vk::DescriptorType::UNIFORM_BUFFER => {
+                    (binding.binding.checked_sub(KERNEL_BUFFER_BINDINGS)?, true)
+                }
+                _ => return None,
+            };
             match binding.source {
                 BindingSource::Buffer(SlotRef {
                     stage: Stage::Kernel,
                     class: SlotClass::Buffer,
                     index,
-                }) if binding.binding as usize == at
-                    && binding.binding < KERNEL_BUFFER_BINDINGS
-                    && ty == vk::DescriptorType::STORAGE_BUFFER
+                }) if place as usize == at
+                    && place < KERNEL_BUFFER_BINDINGS
                     && binding.count == 1 =>
                 {
-                    Some(index)
+                    Some((index, uniform))
                 }
                 _ => None,
             }
@@ -2222,22 +2269,34 @@ fn kernel_views(sets: &[DescriptorSetLayout]) -> Option<Vec<u32>> {
 /// The robustness of every kernel's pipeline on `core`'s device: on a device whose kernels bind
 /// their buffer arguments as storage buffers of set 0 (`DeviceProfile::binds_kernel_buffers`),
 /// robust buffer access 2 for storage buffers, which contains each binding at its buffer's bytes
-/// (`crate::bound`: a read past them reads zero, and a write there is dropped), and the device's
-/// own behaviour for the rest; None elsewhere. A kernel that reads no storage buffer is made with
-/// it too, which changes nothing it reaches.
+/// (`crate::bound`: a read past them reads zero, and a write there is dropped), and for uniform
+/// buffers too on a device whose kernels read constant-space arguments through them
+/// ([`Core::constant_views`]), and the device's own behaviour for the rest; None
+/// elsewhere. A kernel that reads no storage buffer is made with it too, which changes nothing it
+/// reaches.
 pub(crate) fn kernel_robustness(
     core: &Core,
 ) -> Option<vk::PipelineRobustnessCreateInfoEXT<'static>> {
-    (core.translator.profile().binds_kernel_buffers()).then(|| {
-        vk::PipelineRobustnessCreateInfoEXT::default()
-            .storage_buffers(vk::PipelineRobustnessBufferBehaviorEXT::ROBUST_BUFFER_ACCESS_2)
+    let profile = core.translator.profile();
+    let robust = vk::PipelineRobustnessBufferBehaviorEXT::ROBUST_BUFFER_ACCESS_2;
+    (profile.binds_kernel_buffers()).then(|| {
+        let info = vk::PipelineRobustnessCreateInfoEXT::default().storage_buffers(robust);
+        match core.constant_views {
+            true => info.uniform_buffers(robust),
+            false => info,
+        }
     })
 }
 
 /// Whether `set` of a pipeline's layout is the device's: set 1 the device's texture and sampler
 /// arrays (those of them its functions read), set 2 the second-plane array
-/// ([`SECOND_PLANE_SET`], `crate::arrays`), any other set empty. A pipeline with set 2 is made
-/// with the device's second layout ([`reads_second_planes`], `Core::planes_layout`).
+/// ([`SECOND_PLANE_SET`], `crate::arrays`), set 3 the input attachments, binding `c` colour `c`'s
+/// below [`IN_PLACE_COLORS`] ([`INPUT_ATTACHMENT_SET`]), any other set empty. A pipeline with set
+/// 2 is made with the device's second layout ([`reads_second_planes`], `Core::planes_layout`), and
+/// one with set 3 with its layout of the input attachments ([`reads_input_attachments`],
+/// `Core::inputs_layout`), which only a device without the attachment feedback loop holds: a
+/// content of a pipeline whose fragment function reads one is lowered only there
+/// (`VariantKey::input_attachments`).
 pub(crate) fn of_the_device(set: &DescriptorSetLayout) -> bool {
     match set.set {
         1 => set.bindings.iter().all(|binding| {
@@ -2251,8 +2310,23 @@ pub(crate) fn of_the_device(set: &DescriptorSetLayout) -> bool {
                 && (binding.binding, ty, binding.count)
                     == (0, vk::DescriptorType::SAMPLED_IMAGE, crate::floor::TEXTURES)
         }),
+        INPUT_ATTACHMENT_SET => set.bindings.iter().all(|binding| {
+            let ty: vk::DescriptorType = binding.ty.into();
+            binding.source == BindingSource::InputAttachment(binding.binding)
+                && binding.binding < IN_PLACE_COLORS
+                && (ty, binding.count) == (vk::DescriptorType::INPUT_ATTACHMENT, 1)
+        }),
         _ => set.bindings.is_empty(),
     }
+}
+
+/// Whether a pipeline of `sets` reads set 3, the input attachments, which only a fragment function
+/// lowered under `VariantKey::input_attachments` declares, where it reads a colour attachment at
+/// its own pixel (`StageInterface::in_place_colors`, `StageInterface::in_place_textures`): such a
+/// pipeline is made with the device's layout of them (`Core::inputs_layout`), and a draw of it
+/// binds its pass's set 3 first (`crate::render_pass`).
+pub(crate) fn reads_input_attachments(sets: &[DescriptorSetLayout]) -> bool {
+    (sets.iter()).any(|set| set.set == INPUT_ATTACHMENT_SET && !set.bindings.is_empty())
 }
 
 /// Whether a pipeline of `sets` reads set 2, the second-plane array, which only a function lowered
@@ -2300,6 +2374,16 @@ pub(crate) fn access(used: AccessSet) -> Access {
 }
 
 impl ComputePipelineState {
+    /// The words of the state's whole-grid module, where it is at the stage bound: for the device
+    /// tests that check what a kernel declares.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn module_words(&self) -> Option<Vec<u32>> {
+        match &self.inner.compiled.whole.code {
+            Code::Module(words) => Some(words.to_vec()),
+            Code::Heavy(_) => None,
+        }
+    }
+
     /// No Metal counterpart: the consumer's tag for the state, which a lost device's fault report
     /// names it by among the states a command buffer set
     /// ([`RecentCommandBuffer`](crate::RecentCommandBuffer)), read as an encoder sets the state;
@@ -2680,14 +2764,14 @@ impl PipelineInner {
     pub(crate) fn variant(
         &self,
         srgb: u128,
-        words: u32,
+        words: u64,
         chroma: Chroma,
     ) -> Option<Result<Arc<Compiled>, Error>> {
         let core = self.core();
         let (descriptor, key) = self.source.as_ref()?;
         let key = KernelKey {
             srgb: [srgb, 0],
-            words: u64::from(words),
+            words,
             chroma,
             ..key.clone()
         };
@@ -3196,7 +3280,7 @@ impl Kernel {
                 let mut info = vk::ComputePipelineCreateInfo::default()
                     .flags(flags)
                     .stage(stage)
-                    .layout(core.pipeline_layout(self.interface.planes));
+                    .layout(core.pipeline_layout((self.interface.planes, false)));
                 let mut robustness = kernel_robustness(core);
                 if let Some(robustness) = &mut robustness {
                     info = info.push_next(robustness);

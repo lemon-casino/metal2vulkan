@@ -845,6 +845,7 @@ codec_enum! {
     }
     ResourceKind {
         Buffer, Heap(f0), Synthetic(f0), AccelerationStructure(f0), TileAttachment(f0),
+        InputAttachment(f0),
     }
     AccelerationStructureLevel { Primitive, Instance }
     SamplerRef { Slot(f0), Constexpr(f0) }
@@ -981,6 +982,7 @@ codec_enum! {
         ShaderFloat8,
         PointPolygons,
         PipelineRobustness,
+        ShaderTileImageColorReadAccess,
     }
     VkExtension {
         ExtRobustness2, ExtImageRobustness, ExtShaderAtomicFloat, ExtShaderAtomicFloat2,
@@ -1011,6 +1013,7 @@ codec_enum! {
         ExtMultiDraw,
         ExtShaderFloat8,
         ExtPipelineRobustness,
+        ExtShaderTileImage,
     }
     SubgroupOp { Basic, Vote, Arithmetic, Ballot, Shuffle, ShuffleRelative, Clustered, Quad }
     FloatWidth { F16, F32, F64 }
@@ -1090,6 +1093,7 @@ codec_enum! {
         KhrQuadControl,
         KhrPostDepthCoverage,
         ExtFloat8,
+        ExtShaderTileImage,
     }
     StageCreateFlag { RequireFullSubgroups, AllowVaryingSubgroupSize }
     Independence { Only32Bit, All, None }
@@ -1102,8 +1106,8 @@ codec_struct! {
     StageInterface {
         stage, slots, threadgroup, push, descriptors, spec, io, tessellation, writes_memory, payload, reaches_command_buffers, command_writes, writes_textures,
         reads_unbound_resources, writes_unbound_resources, unbound_storage_textures,
-        numbered_samplers, own_pixel_textures,
-        private_bytes, handle_float_images,
+        reaches_unbound_handles, numbered_samplers, own_pixel_textures,
+        private_bytes, handle_float_images, in_place_colors, in_place_textures,
     }
     TessellationStage { domain, control_points }
     TessellationDescriptor {
@@ -1291,7 +1295,7 @@ codec_struct! {
     StageModule {
         stage, entry_point, spirv, specialization, required_subgroup_size, stage_flags,
         reconvergence, precision_notes, strategies, rounded_colors, own_pixel_textures,
-        private_bytes, stats,
+        private_bytes, stats, in_place_colors, in_place_textures,
     }
     SpecializationLayout { constants }
     SpecConstant { id, key, size, default }
@@ -1304,8 +1308,8 @@ codec_struct! {
     PipelineInterface {
         slots, threadgroup, push,
         reaches_command_buffers, command_writes, texture_writing_stages,
-        reads_unbound_resources, writes_unbound_resources, unbound_storage_textures, writes_memory,
-        numbered_samplers, stage_in, handle_float_images,
+        reads_unbound_resources, writes_unbound_resources, unbound_storage_textures,
+        reaches_unbound_handles, writes_memory, numbered_samplers, stage_in, handle_float_images,
     }
     PipelineLayout { sets, push_constants }
     DescriptorSetLayout { set, bindings, flags }
@@ -1419,10 +1423,11 @@ codec_enum! {
         ExtendedRangeBlendWindow,
         PlaneSampleConversion,
         ExtendedRangeFetch,
+        UndefinedFetchInHelpers,
     }
     BindingSource {
         Buffer(f0), Synthetic { stage, binding }, IdentityArray,
-        AccelerationStructure { slot, level }, TileAttachment(f0),
+        AccelerationStructure { slot, level }, TileAttachment(f0), InputAttachment(f0),
     }
     VertexStride { Static(f0), PerBind }
 }

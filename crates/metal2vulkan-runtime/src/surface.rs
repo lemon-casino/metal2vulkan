@@ -336,6 +336,12 @@ pub(crate) struct PlanePlan {
     /// attachment feedback loop: its image takes the feedback usage where the handle's query
     /// offers it with the rest ([`Query::plane`]), else a draw reads it through its shadow.
     pub(crate) looped: bool,
+    /// A pass renders the plane on a device without the attachment feedback loop: its image takes
+    /// the input attachment usage where the handle's query offers it with the rest and its
+    /// tiling's features hold the colour attachment ([`Query::plane`]), so a render pass object's
+    /// subpass of the own inputs form takes it as its own input attachment (`crate::render_pass`);
+    /// else a pass that attaches it takes the no inputs form.
+    pub(crate) inputs: bool,
     pub(crate) view_formats: Vec<vk::Format>,
     pub(crate) texel: u64,
 }
@@ -511,7 +517,8 @@ impl Query<'_> {
     fn plane(&self, at: usize, plan: &PlanePlan) -> Result<PlaneImage, SurfaceCopy> {
         let wanted = IN_PLACE_USAGE | vk::ImageUsageFlags::STORAGE | plan.usage;
         let (own, optimal) = self.features(plan.format);
-        let held = held_usage(wanted, own, optimal, self.tiling(), self.linear_attachments);
+        let (tiling, attachments) = (self.tiling(), self.linear_attachments);
+        let held = held_usage(plan.format, wanted, own, optimal, tiling, attachments);
         let offered = usage_bits(held)
             .filter(|&bit| self.external(plan.format, bit, &[]).is_some())
             .fold(vk::ImageUsageFlags::empty(), |all, bit| all | bit);
@@ -538,6 +545,16 @@ impl Query<'_> {
         if plan.looped && self.external(plan.format, looped, &list).is_some_and(keeps) {
             return Ok(PlaneImage {
                 usage: looped,
+                list,
+                linear: alone,
+            });
+        }
+        let inputs = offered | vk::ImageUsageFlags::INPUT_ATTACHMENT;
+        let rendered = offered.contains(vk::ImageUsageFlags::COLOR_ATTACHMENT) && !alone;
+        let keeps = |features| tiling_verdict(at, inputs, features).is_ok();
+        if plan.inputs && rendered && self.external(plan.format, inputs, &list).is_some_and(keeps) {
+            return Ok(PlaneImage {
+                usage: inputs,
                 list,
                 linear: alone,
             });
@@ -616,10 +633,11 @@ fn usage_bits(usage: vk::ImageUsageFlags) -> impl Iterator<Item = vk::ImageUsage
         .filter(move |&bit| usage.contains(bit))
 }
 
-/// The bits of `wanted` that a plane's image in place holds in its own tiling's format features
-/// (`own`: the `LINEAR` tiling's for an opaque handle, the `DRM_FORMAT_MOD_LINEAR` modifier's for
-/// a dma-buf): for each, what the device's optimal image of the format (`optimal`) has for that
-/// usage ([`kept_features`](crate::texture::kept_features)), and for the colour attachment usage
+/// The bits of `wanted` that a plane's image of `format` in place holds in its own tiling's format
+/// features (`own`: the `LINEAR` tiling's for an opaque handle, the `DRM_FORMAT_MOD_LINEAR`
+/// modifier's for a dma-buf): for each, what the device's optimal image of the format (`optimal`)
+/// has for that usage in a view of the format ([`kept_features`](crate::texture::kept_features),
+/// the storage atomic in `R32_UINT` and `R32_SINT` alone), and for the colour attachment usage
 /// the colour attachment feature itself, as a view of that usage asks
 /// (`VUID-VkImageViewCreateInfo-usage-08931`). That feature is the plain
 /// `VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT`, or `VK_FORMAT_FEATURE_2_LINEAR_COLOR_ATTACHMENT_BIT_NV`
@@ -628,6 +646,7 @@ fn usage_bits(usage: vk::ImageUsageFlags) -> impl Iterator<Item = vk::ImageUsage
 /// linearTilingFeatures" alone, and a modifier's image is not `LINEAR`, so in a modifier's
 /// features it holds nothing.
 pub(crate) fn held_usage(
+    format: vk::Format,
     wanted: vk::ImageUsageFlags,
     own: vk::FormatFeatureFlags2,
     optimal: vk::FormatFeatureFlags2,
@@ -642,7 +661,7 @@ pub(crate) fn held_usage(
     };
     usage_bits(wanted)
         .filter(|&bit| {
-            let mut needs = optimal & crate::texture::kept_features(bit);
+            let mut needs = optimal & crate::texture::kept_features(format, bit);
             if bit == vk::ImageUsageFlags::COLOR_ATTACHMENT {
                 needs |= F::COLOR_ATTACHMENT;
             }
@@ -963,10 +982,11 @@ impl Device {
                     | SurfaceCopy::Usage { .. }
                     | SurfaceCopy::NoModifier)
         );
-        if !laid && plans.iter().any(|plan| plan.looped) {
+        if !laid && plans.iter().any(|plan| plan.looped || plan.inputs) {
             let plain: Vec<PlanePlan> = (plans.iter())
                 .map(|plan| PlanePlan {
                     looped: false,
+                    inputs: false,
                     ..plan.clone()
                 })
                 .collect();
